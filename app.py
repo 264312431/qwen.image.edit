@@ -1,4 +1,5 @@
 import os
+import gc
 import gradio as gr
 import numpy as np
 import spaces
@@ -96,12 +97,11 @@ from qwenimage.transformer_qwenimage import QwenImageTransformer2DModel
 from qwenimage.qwen_fa3_processor import QwenDoubleStreamAttnProcessorFA3
 
 dtype = torch.bfloat16
-device = "cuda" if torch.cuda.is_available() else "cpu"
 
 pipe = QwenImageEditPlusPipeline.from_pretrained(
     "Qwen/Qwen-Image-Edit-2509",
     transformer=QwenImageTransformer2DModel.from_pretrained(
-        "linoyts/Qwen-Image-Edit-Rapid-AIO", # [transformer weights extracted from: Phr00t/Qwen-Image-Edit-Rapid-AIO]
+        "linoyts/Qwen-Image-Edit-Rapid-AIO",
         subfolder='transformer',
         torch_dtype=dtype,
         device_map='cuda'
@@ -109,33 +109,61 @@ pipe = QwenImageEditPlusPipeline.from_pretrained(
     torch_dtype=dtype
 ).to(device)
 
-pipe.load_lora_weights("autoweeb/Qwen-Image-Edit-2509-Photo-to-Anime",
-                       weight_name="Qwen-Image-Edit-2509-Photo-to-Anime_000001000.safetensors",
-                       adapter_name="anime")
-pipe.load_lora_weights("dx8152/Qwen-Edit-2509-Multiple-angles",
-                       weight_name="镜头转换.safetensors",
-                       adapter_name="multiple-angles")
-pipe.load_lora_weights("dx8152/Qwen-Image-Edit-2509-Light_restoration",
-                       weight_name="移除光影.safetensors",
-                       adapter_name="light-restoration")
-pipe.load_lora_weights("dx8152/Qwen-Image-Edit-2509-Relight",
-                       weight_name="Qwen-Edit-Relight.safetensors",
-                       adapter_name="relight")
-pipe.load_lora_weights("dx8152/Qwen-Edit-2509-Multi-Angle-Lighting",
-                       weight_name="多角度灯光-251116.safetensors",
-                       adapter_name="multi-angle-lighting")
-pipe.load_lora_weights("tlennon-ie/qwen-edit-skin",
-                       weight_name="qwen-edit-skin_1.1_000002750.safetensors",
-                       adapter_name="edit-skin")
-pipe.load_lora_weights("lovis93/next-scene-qwen-image-lora-2509",
-                       weight_name="next-scene_lora-v2-3000.safetensors",
-                       adapter_name="next-scene")
-pipe.load_lora_weights("vafipas663/Qwen-Edit-2509-Upscale-LoRA",
-                       weight_name="qwen-edit-enhance_64-v3_000001000.safetensors",
-                       adapter_name="upscale-image")
+# Apply FA3 Optimization
+try:
+    pipe.transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
+    print("Flash Attention 3 Processor set successfully.")
+except Exception as e:
+    print(f"Warning: Could not set FA3 processor: {e}")
 
-pipe.transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
 MAX_SEED = np.iinfo(np.int32).max
+
+# Define the config for all adapters
+ADAPTER_SPECS = {
+    "Photo-to-Anime": {
+        "repo": "autoweeb/Qwen-Image-Edit-2509-Photo-to-Anime",
+        "weights": "Qwen-Image-Edit-2509-Photo-to-Anime_000001000.safetensors",
+        "adapter_name": "anime"
+    },
+    "Multiple-Angles": {
+        "repo": "dx8152/Qwen-Edit-2509-Multiple-angles",
+        "weights": "镜头转换.safetensors",
+        "adapter_name": "multiple-angles"
+    },
+    "Light-Restoration": {
+        "repo": "dx8152/Qwen-Image-Edit-2509-Light_restoration",
+        "weights": "移除光影.safetensors",
+        "adapter_name": "light-restoration"
+    },
+    "Relight": {
+        "repo": "dx8152/Qwen-Image-Edit-2509-Relight",
+        "weights": "Qwen-Edit-Relight.safetensors",
+        "adapter_name": "relight"
+    },
+    "Multi-Angle-Lighting": {
+        "repo": "dx8152/Qwen-Edit-2509-Multi-Angle-Lighting",
+        "weights": "多角度灯光-251116.safetensors",
+        "adapter_name": "multi-angle-lighting"
+    },
+    "Edit-Skin": {
+        "repo": "tlennon-ie/qwen-edit-skin",
+        "weights": "qwen-edit-skin_1.1_000002750.safetensors",
+        "adapter_name": "edit-skin"
+    },
+    "Next-Scene": {
+        "repo": "lovis93/next-scene-qwen-image-lora-2509",
+        "weights": "next-scene_lora-v2-3000.safetensors",
+        "adapter_name": "next-scene"
+    },
+    "Upscale-Image": {
+        "repo": "vafipas663/Qwen-Edit-2509-Upscale-LoRA",
+        "weights": "qwen-edit-enhance_64-v3_000001000.safetensors",
+        "adapter_name": "upscale-image"
+    }
+}
+
+# Track what is currently loaded in memory
+LOADED_ADAPTERS = set()
 
 def update_dimensions_on_upload(image):
     if image is None:
@@ -158,7 +186,7 @@ def update_dimensions_on_upload(image):
     
     return new_width, new_height
 
-@spaces.GPU(duration=30)
+@spaces.GPU
 def infer(
     input_image,
     prompt,
@@ -169,26 +197,40 @@ def infer(
     steps,
     progress=gr.Progress(track_tqdm=True)
 ):
+    # Cleanup memory before starting
+    gc.collect()
+    torch.cuda.empty_cache()
+
     if input_image is None:
         raise gr.Error("Please upload an image to edit.")
 
-    if lora_adapter == "Photo-to-Anime":
-        pipe.set_adapters(["anime"], adapter_weights=[1.0])
-    elif lora_adapter == "Multiple-Angles":
-        pipe.set_adapters(["multiple-angles"], adapter_weights=[1.0])
-    elif lora_adapter == "Light-Restoration":
-        pipe.set_adapters(["light-restoration"], adapter_weights=[1.0])
-    elif lora_adapter == "Relight":
-        pipe.set_adapters(["relight"], adapter_weights=[1.0])
-    elif lora_adapter == "Multi-Angle-Lighting":
-        pipe.set_adapters(["multi-angle-lighting"], adapter_weights=[1.0])
-    elif lora_adapter == "Edit-Skin":
-        pipe.set_adapters(["edit-skin"], adapter_weights=[1.0])
-    elif lora_adapter == "Next-Scene":
-        pipe.set_adapters(["next-scene"], adapter_weights=[1.0])
-    elif lora_adapter == "Upscale-Image":
-        pipe.set_adapters(["upscale-image"], adapter_weights=[1.0])
-        
+    # 1. Get Config for Selected Adapter
+    spec = ADAPTER_SPECS.get(lora_adapter)
+    if not spec:
+        raise gr.Error(f"Configuration not found for: {lora_adapter}")
+
+    adapter_name = spec["adapter_name"]
+
+    # 2. Lazy Loading Logic
+    if adapter_name not in LOADED_ADAPTERS:
+        print(f"--- Downloading and Loading Adapter: {lora_adapter} ---")
+        try:
+            pipe.load_lora_weights(
+                spec["repo"], 
+                weight_name=spec["weights"], 
+                adapter_name=adapter_name
+            )
+            LOADED_ADAPTERS.add(adapter_name)
+        except Exception as e:
+            raise gr.Error(f"Failed to load adapter {lora_adapter}: {e}")
+    else:
+        print(f"--- Adapter {lora_adapter} is already loaded. ---")
+
+    # 3. Activate the specific adapter
+    # Unload others by exclusively setting this one to weight 1.0
+    pipe.set_adapters([adapter_name], adapter_weights=[1.0])
+
+    # 4. Standard Inference Setup
     if randomize_seed:
         seed = random.randint(0, MAX_SEED)
 
@@ -196,31 +238,39 @@ def infer(
     negative_prompt = "worst quality, low quality, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, jpeg artifacts, signature, watermark, username, blurry"
 
     original_image = input_image.convert("RGB")
-    
-    # Use the new function to update dimensions
     width, height = update_dimensions_on_upload(original_image)
 
-    result = pipe(
-        image=original_image,
-        prompt=prompt,
-        negative_prompt=negative_prompt,
-        height=height,
-        width=width,
-        num_inference_steps=steps,
-        generator=generator,
-        true_cfg_scale=guidance_scale,
-    ).images[0]
+    try:
+        result = pipe(
+            image=original_image,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            height=height,
+            width=width,
+            num_inference_steps=steps,
+            generator=generator,
+            true_cfg_scale=guidance_scale,
+        ).images[0]
+        
+        return result, seed
 
-    return result, seed
+    except Exception as e:
+        raise e
+    finally:
+        # Cleanup
+        gc.collect()
+        torch.cuda.empty_cache()
 
-@spaces.GPU(duration=30)
+@spaces.GPU
 def infer_example(input_image, prompt, lora_adapter):
+    if input_image is None:
+        return None, 0
+    
     input_pil = input_image.convert("RGB")
     guidance_scale = 1.0
     steps = 4
     result, seed = infer(input_pil, prompt, lora_adapter, 0, True, guidance_scale, steps)
     return result, seed
-
 
 css="""
 #col-container {
@@ -251,9 +301,10 @@ with gr.Blocks() as demo:
                 output_image = gr.Image(label="Output Image", interactive=False, format="png", height=353)
                 
                 with gr.Row():
+                    # Dynamic keys based on the config dict
                     lora_adapter = gr.Dropdown(
                         label="Choose Editing Style",
-                        choices=["Photo-to-Anime", "Multiple-Angles", "Light-Restoration", "Multi-Angle-Lighting", "Upscale-Image", "Relight", "Next-Scene", "Edit-Skin"],
+                        choices=list(ADAPTER_SPECS.keys()),
                         value="Photo-to-Anime"
                     )
                 with gr.Accordion("Advanced Settings", open=False, visible=False):
