@@ -170,16 +170,6 @@ ADAPTER_SPECS = {
         "weights": "qwen_image_edit_2509_upscale.safetensors",
         "adapter_name": "upscale-2k"
     },
-    "Anything2Real": {
-        "repo": "lrzjason/QwenEdit-Anything2Real_Alpha",
-        "weights": "Anything2RealAlpha.safetensors",
-        "adapter_name": "anything-2-real"
-    },
-    "3DChibi": {
-        "repo": "rsshekhawat/Qwen-Edit-3DChibi-LoRA",
-        "weights": "qwen_3d_chibi_lora_v1_000000820.safetensors",
-        "adapter_name": "3d-chibi"
-    }
 }
 
 # Track what is currently loaded in memory
@@ -346,8 +336,6 @@ with gr.Blocks() as demo:
                 ["examples/2.jpeg", "Switch the camera to a top-down right corner view.", "Multiple-Angles"],
                 ["examples/9.jpg", "The camera moves slightly forward as sunlight breaks through the clouds, casting a soft glow around the character's silhouette in the mist. Realistic cinematic style, atmospheric depth.", "Next-Scene"],
                 ["examples/8.jpg", "Make the subjects skin details more prominent and natural.", "Edit-Skin"],
-                ["examples/13.jpg", "Change the picture to a realistic photograph.", "Anything2Real"],
-                ["examples/14.jpg", "Convert this image into 3D Chibi Style.", "3DChibi"],
                 ["examples/6.jpg", "Switch the camera to a bottom-up view.", "Multiple-Angles"],
                 ["examples/6.jpg", "Rotate the camera 180 degrees upside down.", "Multiple-Angles"],
                 ["examples/4.jpg", "Rotate the camera 45 degrees to the right.", "Multiple-Angles"],
