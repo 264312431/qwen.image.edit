@@ -170,11 +170,6 @@ ADAPTER_SPECS = {
         "weights": "qwen_image_edit_2509_upscale.safetensors",
         "adapter_name": "upscale-2k"
     },
-    "Eliminate-Light-And-Shadow": {
-        "repo": "YaoJiefu/Eliminate-light-and-shadow",
-        "weights": "Eliminate-light-and-shadow.safetensors",
-        "adapter_name": "eliminate-light-and-shadow"
-    },
 }
 
 # Track what is currently loaded in memory
@@ -334,7 +329,6 @@ with gr.Blocks() as demo:
                 ["examples/5.jpg", "Remove shadows and relight the image using soft lighting.", "Light-Restoration"],
                 ["examples/4.jpg", "Use a subtle golden-hour filter with smooth light diffusion.", "Relight"],
                 ["examples/2.jpeg", "Rotate the camera 45 degrees to the left.", "Multiple-Angles"],
-                ["examples/ELS.jpg", "Eliminate light and shadow.", "Eliminate-Light-And-Shadow"],
                 ["examples/12.jpg", "flatcolor Desaturate the image and lower the contrast to create a flat, ungraded look similar to a camera log profile. Preserve details in the highlights and shadows.", "Flat-Log"],
                 ["examples/7.jpg", "Light source from the Right Rear", "Multi-Angle-Lighting"],
                 ["examples/10.jpeg", "Upscale the image.", "Upscale-Image"],
