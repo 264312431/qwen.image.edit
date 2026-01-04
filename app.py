@@ -130,6 +130,11 @@ ADAPTER_SPECS = {
         "weights": "Qwen-Image-Edit-Anime-Semi-Realistic-Detailer-v1.safetensors",
         "adapter_name": "semirealistic"
     },
+    "Any2Real": {
+        "repo": "lrzjason/QwenEdit-Anything2Real_Alpha",
+        "weights": "Anything2RealAlpha.safetensors",
+        "adapter_name": "photoreal"
+    },
     "Multiple-Angles": {
         "repo": "dx8152/Qwen-Edit-2509-Multiple-angles",
         "weights": "镜头转换.safetensors",
