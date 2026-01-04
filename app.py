@@ -125,6 +125,11 @@ ADAPTER_SPECS = {
         "weights": "Qwen-Image-Edit-2509-Photo-to-Anime_000001000.safetensors",
         "adapter_name": "anime"
     },
+    "Semirealistic-photo-detailer": {
+        "repo": "rzgar/Qwen-Image-Edit-semi-realistic-detailer",
+        "weights": "Qwen-Image-Edit-Anime-Semi-Realistic-Detailer-v1.safetensors",
+        "adapter_name": "semirealistic"
+    },
     "Multiple-Angles": {
         "repo": "dx8152/Qwen-Edit-2509-Multiple-angles",
         "weights": "镜头转换.safetensors",
