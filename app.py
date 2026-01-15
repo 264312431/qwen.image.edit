@@ -133,11 +133,11 @@ ADAPTER_SPECS = {
     "Any2Real_Alpha": {
         "repo": "lrzjason/QwenEdit-Anything2Real_Alpha",
         "weights": "Anything2RealAlpha.safetensors",
-        "adapter_name": "photoreal"
+        "adapter_name": "photorealpha"
     },
     "Any2Real_2601": {
-        "repo": "lrzjason/QwenEdit-Anything2Real_2601",
-        "weights": "anything2real_2601.safetensors",
+        "repo": "lrzjason/Anything2Real_2601",
+        "weights": "anything2real_2601_A_final_patched.safetensors",
         "adapter_name": "photoreal"
     },
     "Multiple-Angles": {
