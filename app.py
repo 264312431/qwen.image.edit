@@ -99,7 +99,7 @@ from qwenimage.qwen_fa3_processor import QwenDoubleStreamAttnProcessorFA3
 dtype = torch.bfloat16
 
 pipe = QwenImageEditPlusPipeline.from_pretrained(
-    "Qwen/Qwen-Image-Edit-2509",
+    "Qwen/Qwen-Image-Edit-2511",
     transformer=QwenImageTransformer2DModel.from_pretrained(
         "linoyts/Qwen-Image-Edit-Rapid-AIO", # -> diffusers compatiable transformer weights extracted from [Phr00t/Qwen-Image-Edit-Rapid-AIO]
         subfolder='transformer',
@@ -137,7 +137,7 @@ ADAPTER_SPECS = {
     },
     "Any2Real_2601": {
         "repo": "lrzjason/QwenEdit-Anything2Real_2601",
-        "weights": "anything2real_2601_A_final_patched.safetensors",
+        "weights": "anything2real_2601.safetensors",
         "adapter_name": "photoreal"
     },
     "Multiple-Angles": {
