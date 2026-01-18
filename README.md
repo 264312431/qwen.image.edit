@@ -1,5 +1,5 @@
 ---
-title: Qwen Image Edit 2509 LoRAs Fast
+title: Qwen Image Edit 2511 LoRAs Fast
 emoji: ⚡
 colorFrom: red
 colorTo: yellow
