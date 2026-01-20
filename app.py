@@ -196,6 +196,7 @@ ADAPTER_SPECS = {
 # Preset prompt per LoRA (leave empty for others)
 LORA_PRESET_PROMPTS = {
     "Any2Real_2601": "change the picture 1 to realistic photograph",
+    "Semirealistic-photo-detailer": "transform the image to semi-realistic image",
 }
 
 # Track what is currently loaded in memory
