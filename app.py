@@ -101,7 +101,7 @@ dtype = torch.bfloat16
 pipe = QwenImageEditPlusPipeline.from_pretrained(
     "Qwen/Qwen-Image-Edit-2511",
     transformer=QwenImageTransformer2DModel.from_pretrained(
-        "Pr0f3ssi0n4ln00b/Phr00t-Qwen-Rapid-AIO",  # diffusers-compatible transformer weights
+        "Pr0f3ssi0n4ln00b/Phr00t-Qwen-Rapid-AIO",
         subfolder="transformer",
         torch_dtype=dtype,
         device_map="cuda",
@@ -124,112 +124,151 @@ MAX_SEED = np.iinfo(np.int32).max
 
 NONE_LORA = "None"
 
-# Define the config for all adapters
 ADAPTER_SPECS = {
     "Photo-to-Anime": {
+        "type": "single",
         "repo": "autoweeb/Qwen-Image-Edit-2509-Photo-to-Anime",
         "weights": "Qwen-Image-Edit-2509-Photo-to-Anime_000001000.safetensors",
         "adapter_name": "anime",
+        "strength": 1.0,
     },
     "Semirealistic-photo-detailer": {
+        "type": "single",
         "repo": "rzgar/Qwen-Image-Edit-semi-realistic-detailer",
         "weights": "Qwen-Image-Edit-Anime-Semi-Realistic-Detailer-v1.safetensors",
         "adapter_name": "semirealistic",
+        "strength": 1.0,
     },
-    "Any2Real_Alpha": {
-        "repo": "lrzjason/QwenEdit-Anything2Real_Alpha",
-        "weights": "Anything2RealAlpha.safetensors",
-        "adapter_name": "photorealpha",
+    "AnyPose": {
+        "type": "package",
+        "parts": [
+            {
+                "repo": "lilylilith/AnyPose",
+                "weights": "2511-AnyPose-base-000006250.safetensors",
+                "adapter_name": "anypose-base",
+                "strength": 0.7,
+            },
+            {
+                "repo": "lilylilith/AnyPose",
+                "weights": "2511-AnyPose-helper-00006000.safetensors",
+                "adapter_name": "anypose-helper",
+                "strength": 0.7,
+            },
+        ],
     },
     "Any2Real_2601": {
+        "type": "single",
         "repo": "lrzjason/Anything2Real_2601",
         "weights": "anything2real_2601_A_final_patched.safetensors",
         "adapter_name": "photoreal",
+        "strength": 1.0,
+    },
+    "Hyperrealistic-Portrait": {
+        "type": "single",
+        "repo": "prithivMLmods/Qwen-Image-Edit-2511-Hyper-Realistic-Portrait",
+        "weights": "HRP_20.safetensors",
+        "adapter_name": "HRPortrait",
+        "strength": 1.0,
     },
     "Multiple-Angles": {
+        "type": "single",
         "repo": "dx8152/Qwen-Edit-2509-Multiple-angles",
         "weights": "镜头转换.safetensors",
         "adapter_name": "multiple-angles",
+        "strength": 1.0,
     },
     "Light-Restoration": {
+        "type": "single",
         "repo": "dx8152/Qwen-Image-Edit-2509-Light_restoration",
         "weights": "移除光影.safetensors",
         "adapter_name": "light-restoration",
+        "strength": 1.0,
     },
     "Relight": {
+        "type": "single",
         "repo": "dx8152/Qwen-Image-Edit-2509-Relight",
         "weights": "Qwen-Edit-Relight.safetensors",
         "adapter_name": "relight",
+        "strength": 1.0,
     },
     "Multi-Angle-Lighting": {
+        "type": "single",
         "repo": "dx8152/Qwen-Edit-2509-Multi-Angle-Lighting",
         "weights": "多角度灯光-251116.safetensors",
         "adapter_name": "multi-angle-lighting",
+        "strength": 1.0,
     },
     "Edit-Skin": {
+        "type": "single",
         "repo": "tlennon-ie/qwen-edit-skin",
         "weights": "qwen-edit-skin_1.1_000002750.safetensors",
         "adapter_name": "edit-skin",
+        "strength": 1.0,
     },
     "Next-Scene": {
+        "type": "single",
         "repo": "lovis93/next-scene-qwen-image-lora-2509",
         "weights": "next-scene_lora-v2-3000.safetensors",
         "adapter_name": "next-scene",
+        "strength": 1.0,
     },
     "Flat-Log": {
+        "type": "single",
         "repo": "tlennon-ie/QwenEdit2509-FlatLogColor",
         "weights": "QwenEdit2509-FlatLogColor.safetensors",
         "adapter_name": "flat-log",
+        "strength": 1.0,
     },
     "Upscale-Image": {
+        "type": "single",
         "repo": "vafipas663/Qwen-Edit-2509-Upscale-LoRA",
         "weights": "qwen-edit-enhance_64-v3_000001000.safetensors",
         "adapter_name": "upscale-image",
+        "strength": 1.0,
     },
+    # ✅ We'll auto-bump requested resolution when this is selected
     "Upscale2K": {
+        "type": "single",
         "repo": "valiantcat/Qwen-Image-Edit-2509-Upscale2K",
         "weights": "qwen_image_edit_2509_upscale.safetensors",
         "adapter_name": "upscale-2k",
+        "strength": 1.0,
+        "target_long_edge": 2048,  # <-- add this
     },
 }
 
-# Preset prompt per LoRA (leave empty for others)
 LORA_PRESET_PROMPTS = {
     "Any2Real_2601": "change the picture 1 to realistic photograph",
     "Semirealistic-photo-detailer": "transform the image to semi-realistic image",
+    "AnyPose": "Make the person in image 1 do the exact same pose of the person in image 2. Changing the style and background of the image of the person in image 1 is undesirable, so don't do it. The new pose should be pixel accurate to the pose we are trying to copy. The position of the arms and head and legs should be the same as the pose we are trying to copy. Change the field of view and angle to match exactly image 2. Head tilt and eye gaze pose should match the person in image 2.",
+    "Hyperrealistic-Portrait": "Transform the image into an ultra-realistic photorealistic portrait with strict identity preservation, facing straight to the camera. Enhance pore-level skin textures, realistic moisture effects, and natural wet hair clumping against the skin. Apply cool-toned soft-box lighting with subtle highlights and shadows, maintain realistic green-hazel eye catchlights without synthetic gloss, and preserve soft natural lip texture. Use shallow depth of field with a clean bokeh background, an 85mm macro photographic look, and raw photo grading without retouching to maintain realism and original details.",
+    "Upscale2K": "Upscale this picture to 4K resolution.",
 }
 
-# Track what is currently loaded in memory
+# Track what is currently loaded in memory (adapter_name values)
 LOADED_ADAPTERS = set()
+
+def _round8(x: int) -> int:
+    return max(8, (int(x) // 8) * 8)
+
+def compute_dimensions(image: Image.Image, long_edge: int) -> tuple[int, int]:
+    """Preserve aspect ratio, set the longest edge to long_edge, then round to multiples of 8."""
+    w, h = image.size
+    if w >= h:
+        new_w = long_edge
+        new_h = int(round(long_edge * (h / w)))
+    else:
+        new_h = long_edge
+        new_w = int(round(long_edge * (w / h)))
+    return _round8(new_w), _round8(new_h)
 
 def update_dimensions_on_upload(image):
     if image is None:
         return 1024, 1024
-
-    original_width, original_height = image.size
-
-    if original_width > original_height:
-        new_width = 1024
-        aspect_ratio = original_height / original_width
-        new_height = int(new_width * aspect_ratio)
-    else:
-        new_height = 1024
-        aspect_ratio = original_width / original_height
-        new_width = int(new_height * aspect_ratio)
-
-    # Ensure dimensions are multiples of 8
-    new_width = (new_width // 8) * 8
-    new_height = (new_height // 8) * 8
-
-    return new_width, new_height
+    # default behavior: fit to 1024 long edge
+    return compute_dimensions(image, 1024)
 
 def on_lora_change(selected_lora, current_prompt):
-    """
-    - If user selects a LoRA with a preset prompt:
-        - Fill prompt ONLY if it's currently empty or matches the previous preset behavior.
-      (To keep this simple and non-destructive: only fill when empty.)
-    - If user selects None: don't touch prompt.
-    """
     if selected_lora == NONE_LORA:
         return gr.update(value=current_prompt)
 
@@ -238,6 +277,65 @@ def on_lora_change(selected_lora, current_prompt):
         return gr.update(value=preset)
 
     return gr.update(value=current_prompt)
+
+def _ensure_loaded_and_get_active_adapters(selected_lora: str):
+    spec = ADAPTER_SPECS.get(selected_lora)
+    if not spec:
+        raise gr.Error(f"Configuration not found for: {selected_lora}")
+
+    adapter_names = []
+    adapter_weights = []
+
+    if spec.get("type") == "package":
+        parts = spec.get("parts", [])
+        if not parts:
+            raise gr.Error(f"Package spec has no parts: {selected_lora}")
+
+        for part in parts:
+            repo = part["repo"]
+            weights = part["weights"]
+            adapter_name = part["adapter_name"]
+            strength = float(part.get("strength", 1.0))
+
+            if adapter_name not in LOADED_ADAPTERS:
+                print(f"--- Downloading and Loading Adapter Part: {selected_lora} / {adapter_name} ---")
+                try:
+                    pipe.load_lora_weights(repo, weight_name=weights, adapter_name=adapter_name)
+                    LOADED_ADAPTERS.add(adapter_name)
+                except Exception as e:
+                    raise gr.Error(f"Failed to load adapter part {selected_lora}/{adapter_name}: {e}")
+            else:
+                print(f"--- Adapter part already loaded: {selected_lora} / {adapter_name} ---")
+
+            adapter_names.append(adapter_name)
+            adapter_weights.append(strength)
+
+    else:
+        repo = spec["repo"]
+        weights = spec["weights"]
+        adapter_name = spec["adapter_name"]
+        strength = float(spec.get("strength", 1.0))
+
+        if adapter_name not in LOADED_ADAPTERS:
+            print(f"--- Downloading and Loading Adapter: {selected_lora} ---")
+            try:
+                pipe.load_lora_weights(repo, weight_name=weights, adapter_name=adapter_name)
+                LOADED_ADAPTERS.add(adapter_name)
+            except Exception as e:
+                raise gr.Error(f"Failed to load adapter {selected_lora}: {e}")
+        else:
+            print(f"--- Adapter {selected_lora} is already loaded. ---")
+
+        adapter_names = [adapter_name]
+        adapter_weights = [strength]
+
+    return adapter_names, adapter_weights
+
+def get_target_long_edge_for_lora(lora_adapter: str) -> int:
+    """Return desired long-edge resolution for this selection (default 1024)."""
+    if lora_adapter == "Upscale2K":
+        return int(ADAPTER_SPECS["Upscale2K"].get("target_long_edge", 2048))
+    return 1024
 
 @spaces.GPU
 def infer(
@@ -250,7 +348,6 @@ def infer(
     steps,
     progress=gr.Progress(track_tqdm=True),
 ):
-    # Cleanup memory before starting
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -258,42 +355,17 @@ def infer(
     if input_image is None:
         raise gr.Error("Please upload an image to edit.")
 
-    # 1) Handle "None" LoRA: disable adapters
+    # Handle "None"
     if lora_adapter == NONE_LORA:
-        # Ensure no adapters are active
         try:
             pipe.set_adapters([], adapter_weights=[])
         except Exception:
-            # Some versions may not like empty lists; as a fallback set weights of all loaded adapters to 0
             if LOADED_ADAPTERS:
                 pipe.set_adapters(list(LOADED_ADAPTERS), adapter_weights=[0.0] * len(LOADED_ADAPTERS))
     else:
-        # 2) Get Config for Selected Adapter
-        spec = ADAPTER_SPECS.get(lora_adapter)
-        if not spec:
-            raise gr.Error(f"Configuration not found for: {lora_adapter}")
+        adapter_names, adapter_weights = _ensure_loaded_and_get_active_adapters(lora_adapter)
+        pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
 
-        adapter_name = spec["adapter_name"]
-
-        # 3) Lazy Loading Logic
-        if adapter_name not in LOADED_ADAPTERS:
-            print(f"--- Downloading and Loading Adapter: {lora_adapter} ---")
-            try:
-                pipe.load_lora_weights(
-                    spec["repo"],
-                    weight_name=spec["weights"],
-                    adapter_name=adapter_name,
-                )
-                LOADED_ADAPTERS.add(adapter_name)
-            except Exception as e:
-                raise gr.Error(f"Failed to load adapter {lora_adapter}: {e}")
-        else:
-            print(f"--- Adapter {lora_adapter} is already loaded. ---")
-
-        # 4) Activate ONLY the selected adapter
-        pipe.set_adapters([adapter_name], adapter_weights=[1.0])
-
-    # 5) Standard Inference Setup
     if randomize_seed:
         seed = random.randint(0, MAX_SEED)
 
@@ -304,7 +376,10 @@ def infer(
     )
 
     original_image = input_image.convert("RGB")
-    width, height = update_dimensions_on_upload(original_image)
+
+    # ✅ Automatic resolution bump for Upscale2K
+    target_long_edge = get_target_long_edge_for_lora(lora_adapter)
+    width, height = compute_dimensions(original_image, target_long_edge)
 
     try:
         result = pipe(
@@ -320,10 +395,7 @@ def infer(
 
         return result, seed
 
-    except Exception as e:
-        raise e
     finally:
-        # Cleanup
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -376,7 +448,7 @@ with gr.Blocks() as demo:
                     lora_adapter = gr.Dropdown(
                         label="Choose Editing Style",
                         choices=lora_choices,
-                        value=NONE_LORA,  # default is None
+                        value=NONE_LORA,
                     )
 
                 with gr.Accordion("Advanced Settings", open=False, visible=False):
@@ -385,7 +457,6 @@ with gr.Blocks() as demo:
                     guidance_scale = gr.Slider(label="Guidance Scale", minimum=1.0, maximum=10.0, step=0.1, value=1.0)
                     steps = gr.Slider(label="Inference Steps", minimum=1, maximum=50, step=1, value=4)
 
-        # When a user selects a LoRA, optionally auto-fill the prompt (only if the prompt is currently empty)
         lora_adapter.change(
             fn=on_lora_change,
             inputs=[lora_adapter, prompt],
