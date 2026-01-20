@@ -6,7 +6,7 @@ import spaces
 import torch
 import random
 from PIL import Image
-from typing import Iterable
+from typing import Iterable, Optional
 
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file as safetensors_load_file
@@ -14,9 +14,10 @@ from safetensors.torch import load_file as safetensors_load_file
 from gradio.themes import Soft
 from gradio.themes.utils import colors, fonts, sizes
 
-# -------------------------
+# ============================================================
 # Theme
-# -------------------------
+# ============================================================
+
 colors.orange_red = colors.Color(
     name="orange_red",
     c50="#FFF0E5",
@@ -85,9 +86,10 @@ class OrangeRedTheme(Soft):
 
 orange_red_theme = OrangeRedTheme()
 
-# -------------------------
-# Device / pipeline
-# -------------------------
+# ============================================================
+# Device
+# ============================================================
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 print("CUDA_VISIBLE_DEVICES=", os.environ.get("CUDA_VISIBLE_DEVICES"))
@@ -100,7 +102,11 @@ if torch.cuda.is_available():
     print("device name:", torch.cuda.get_device_name(torch.cuda.current_device()))
 print("Using device:", device)
 
-from diffusers import FlowMatchEulerDiscreteScheduler  # noqa: F401 (kept if you want it later)
+# ============================================================
+# Pipeline
+# ============================================================
+
+from diffusers import FlowMatchEulerDiscreteScheduler  # noqa: F401
 from qwenimage.pipeline_qwenimage_edit_plus import QwenImageEditPlusPipeline
 from qwenimage.transformer_qwenimage import QwenImageTransformer2DModel
 from qwenimage.qwen_fa3_processor import QwenDoubleStreamAttnProcessorFA3
@@ -127,9 +133,10 @@ except Exception as e:
 
 MAX_SEED = np.iinfo(np.int32).max
 
-# -------------------------
+# ============================================================
 # LoRA adapters + presets
-# -------------------------
+# ============================================================
+
 NONE_LORA = "None"
 
 ADAPTER_SPECS = {
@@ -149,7 +156,7 @@ ADAPTER_SPECS = {
     },
     "AnyPose": {
         "type": "package",
-        "requires_two_images": True,  # <-- multi-input
+        "requires_two_images": True,
         "image2_label": "Upload Pose Reference (Image 2)",
         "parts": [
             {
@@ -182,13 +189,13 @@ ADAPTER_SPECS = {
     },
     "BFS-Best-FaceSwap": {
         "type": "single",
-        "requires_two_images": True,  # <-- multi-input (Head V5 uses inverted order: body first, face second)
+        "requires_two_images": True,
         "image2_label": "Upload Head/Face Donor (Image 2)",
         "repo": "Alissonerdx/BFS-Best-Face-Swap",
         "weights": "bfs_head_v5_2511_merged_version_rank_16_fp16.safetensors",
         "adapter_name": "BFS-Best-Faceswap",
         "strength": 1.0,
-        "needs_alpha_fix": True,  # <-- apply alpha fallback for this LoRA
+        "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
     },
     "Multiple-Angles": {
         "type": "single",
@@ -268,9 +275,10 @@ LORA_PRESET_PROMPTS = {
 # Track what is currently loaded in memory (adapter_name values)
 LOADED_ADAPTERS = set()
 
-# -------------------------
+# ============================================================
 # Helpers: resolution
-# -------------------------
+# ============================================================
+
 def _round8(x: int) -> int:
     return max(8, (int(x) // 8) * 8)
 
@@ -288,10 +296,9 @@ def get_target_long_edge_for_lora(lora_adapter: str) -> int:
     spec = ADAPTER_SPECS.get(lora_adapter, {})
     return int(spec.get("target_long_edge", 1024))
 
-# -------------------------
+# ============================================================
 # Helpers: multi-input routing
-# -------------------------
-MULTI_INPUT_LORAS = {"AnyPose", "BFS-Best-FaceSwap"}
+# ============================================================
 
 def lora_requires_two_images(lora_adapter: str) -> bool:
     return bool(ADAPTER_SPECS.get(lora_adapter, {}).get("requires_two_images", False))
@@ -299,11 +306,13 @@ def lora_requires_two_images(lora_adapter: str) -> bool:
 def image2_label_for_lora(lora_adapter: str) -> str:
     return str(ADAPTER_SPECS.get(lora_adapter, {}).get("image2_label", "Upload Reference (Image 2)"))
 
-def prepare_pipe_images(lora_adapter: str, img1: Image.Image, img2: Image.Image | None):
+def prepare_pipe_images(lora_adapter: str, img1: Image.Image, img2: Optional[Image.Image]):
     """
-    Returns:
-      - single PIL image for normal LoRAs
-      - [img1, img2] for multi-input LoRAs (Image 1 base/body, Image 2 reference/donor)
+    For multi-input LoRAs:
+      - AnyPose: [img1(base/subject), img2(pose reference)]
+      - BFS:     [img1(body/base), img2(head donor)]
+    Otherwise:
+      - single image
     """
     if lora_requires_two_images(lora_adapter):
         if img2 is None:
@@ -311,60 +320,69 @@ def prepare_pipe_images(lora_adapter: str, img1: Image.Image, img2: Image.Image 
         return [img1, img2]
     return img1
 
-# -------------------------
-# Helpers: BFS alpha fix (for 'img_in.alpha' KeyError)
-# -------------------------
+# ============================================================
+# Helpers: BFS alpha key fix
+# ============================================================
+
 def _inject_missing_alpha_keys(state_dict: dict) -> dict:
     """
     Diffusers' Qwen LoRA converter expects '<module>.alpha' keys.
-    If they're missing, we assume alpha = rank (neutral scaling).
+    BFS safetensors omits them. We inject alpha = rank (neutral scaling).
+
+    IMPORTANT: diffusers may strip 'diffusion_model.' before lookup, so we
+    inject BOTH:
+      - diffusion_model.xxx.alpha
+      - xxx.alpha
     """
-    # Find bases from lora_down weights like: 'img_in.lora_down.weight'
     bases = {}
+
     for k, v in state_dict.items():
         if not isinstance(v, torch.Tensor):
             continue
-        if k.endswith(".lora_down.weight"):
+        if k.endswith(".lora_down.weight") and v.ndim >= 1:
             base = k[: -len(".lora_down.weight")]
-            # rank is first dim of lora_down
-            rank = int(v.shape[0]) if v.ndim >= 1 else 1
+            rank = int(v.shape[0])
             bases[base] = rank
 
-    # Inject missing alpha keys
     for base, rank in bases.items():
-        alpha_key = f"{base}.alpha"
-        if alpha_key not in state_dict:
-            state_dict[alpha_key] = torch.tensor(float(rank), dtype=torch.float32)
+        alpha_tensor = torch.tensor(float(rank), dtype=torch.float32)
+
+        full_alpha = f"{base}.alpha"
+        if full_alpha not in state_dict:
+            state_dict[full_alpha] = alpha_tensor
+
+        if base.startswith("diffusion_model."):
+            stripped_base = base[len("diffusion_model.") :]
+            stripped_alpha = f"{stripped_base}.alpha"
+            if stripped_alpha not in state_dict:
+                state_dict[stripped_alpha] = alpha_tensor
 
     return state_dict
 
 def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: str, needs_alpha_fix: bool = False):
     """
-    Normal: pipe.load_lora_weights(repo, weight_name=..., adapter_name=...)
-    Fallback (for BFS): download safetensors, inject missing *.alpha keys, then load via dict.
+    Normal path: pipe.load_lora_weights(repo, weight_name=..., adapter_name=...)
+    BFS fallback: download safetensors, inject missing alpha keys, then load from dict.
     """
     try:
         pipe.load_lora_weights(repo, weight_name=weight_name, adapter_name=adapter_name)
         return
-
     except KeyError as e:
-        # If Diffusers conversion expects missing alpha keys (e.g. 'img_in.alpha'), patch and retry.
         if not needs_alpha_fix:
             raise
-
         print(f"⚠️ LoRA load KeyError: {e}. Applying alpha-key fallback and retrying...")
+
         local_path = hf_hub_download(repo_id=repo, filename=weight_name)
         sd = safetensors_load_file(local_path)
-
         sd = _inject_missing_alpha_keys(sd)
 
-        # Loading from dict still goes through conversion, but now the required alpha keys exist.
         pipe.load_lora_weights(sd, adapter_name=adapter_name)
         return
 
-# -------------------------
-# LoRA loading (single/package) with strengths
-# -------------------------
+# ============================================================
+# LoRA loader: single/package + strengths
+# ============================================================
+
 def _ensure_loaded_and_get_active_adapters(selected_lora: str):
     spec = ADAPTER_SPECS.get(selected_lora)
     if not spec:
@@ -383,6 +401,7 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
             weights = part["weights"]
             adapter_name = part["adapter_name"]
             strength = float(part.get("strength", 1.0))
+            needs_alpha_fix = bool(part.get("needs_alpha_fix", False))
 
             if adapter_name not in LOADED_ADAPTERS:
                 print(f"--- Downloading and Loading Adapter Part: {selected_lora} / {adapter_name} ---")
@@ -391,7 +410,7 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
                         repo=repo,
                         weight_name=weights,
                         adapter_name=adapter_name,
-                        needs_alpha_fix=bool(part.get("needs_alpha_fix", False)),
+                        needs_alpha_fix=needs_alpha_fix,
                     )
                     LOADED_ADAPTERS.add(adapter_name)
                 except Exception as e:
@@ -429,11 +448,12 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
 
     return adapter_names, adapter_weights
 
-# -------------------------
-# UI change handlers
-# -------------------------
+# ============================================================
+# UI handlers
+# ============================================================
+
 def on_lora_change_ui(selected_lora, current_prompt):
-    # Prompt preset (only fill if empty)
+    # Preset prompt (fill only if empty)
     if selected_lora != NONE_LORA:
         preset = LORA_PRESET_PROMPTS.get(selected_lora, "")
         if preset and (current_prompt is None or str(current_prompt).strip() == ""):
@@ -444,17 +464,17 @@ def on_lora_change_ui(selected_lora, current_prompt):
         prompt_update = gr.update(value=current_prompt)
 
     # Image2 visibility/label
-    if selected_lora in MULTI_INPUT_LORAS:
+    if lora_requires_two_images(selected_lora):
         img2_update = gr.update(visible=True, label=image2_label_for_lora(selected_lora))
     else:
-        # hide and clear image2 to avoid stale usage
         img2_update = gr.update(visible=False, value=None, label="Upload Reference (Image 2)")
 
     return prompt_update, img2_update
 
-# -------------------------
+# ============================================================
 # Inference
-# -------------------------
+# ============================================================
+
 @spaces.GPU
 def infer(
     input_image_1,
@@ -497,10 +517,9 @@ def infer(
     img1 = input_image_1.convert("RGB")
     img2 = input_image_2.convert("RGB") if input_image_2 is not None else None
 
-    # Multi-input vs single-input
     pipe_images = prepare_pipe_images(lora_adapter, img1, img2)
 
-    # Resolution from Image 1 (base/body/target) + optional Upscale2K bump
+    # Resolution derived from Image 1 (base/body/target); Upscale2K bumps long edge
     target_long_edge = get_target_long_edge_for_lora(lora_adapter)
     width, height = compute_dimensions(img1, target_long_edge)
 
@@ -516,7 +535,6 @@ def infer(
             true_cfg_scale=guidance_scale,
         ).images[0]
         return result, seed
-
     finally:
         gc.collect()
         if torch.cuda.is_available():
@@ -529,13 +547,14 @@ def infer_example(input_image, prompt, lora_adapter):
     input_pil = input_image.convert("RGB")
     guidance_scale = 1.0
     steps = 4
-    # Examples never supply Image 2; your example list also doesn't include AnyPose/BFS.
+    # Examples don't supply Image 2; and example list doesn't include AnyPose/BFS.
     result, seed = infer(input_pil, None, prompt, lora_adapter, 0, True, guidance_scale, steps)
     return result, seed
 
-# -------------------------
+# ============================================================
 # UI
-# -------------------------
+# ============================================================
+
 css = """
 #col-container {
     margin: 0 auto;
