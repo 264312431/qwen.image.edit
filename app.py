@@ -7,13 +7,16 @@ import torch
 import random
 from PIL import Image
 from typing import Iterable
+
+from huggingface_hub import hf_hub_download
+from safetensors.torch import load_file as safetensors_load_file
+
 from gradio.themes import Soft
 from gradio.themes.utils import colors, fonts, sizes
 
 # -------------------------
 # Theme
 # -------------------------
-
 colors.orange_red = colors.Color(
     name="orange_red",
     c50="#FFF0E5",
@@ -83,9 +86,8 @@ class OrangeRedTheme(Soft):
 orange_red_theme = OrangeRedTheme()
 
 # -------------------------
-# Device
+# Device / pipeline
 # -------------------------
-
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 print("CUDA_VISIBLE_DEVICES=", os.environ.get("CUDA_VISIBLE_DEVICES"))
@@ -98,11 +100,7 @@ if torch.cuda.is_available():
     print("device name:", torch.cuda.get_device_name(torch.cuda.current_device()))
 print("Using device:", device)
 
-# -------------------------
-# Pipeline
-# -------------------------
-
-from diffusers import FlowMatchEulerDiscreteScheduler
+from diffusers import FlowMatchEulerDiscreteScheduler  # noqa: F401 (kept if you want it later)
 from qwenimage.pipeline_qwenimage_edit_plus import QwenImageEditPlusPipeline
 from qwenimage.transformer_qwenimage import QwenImageTransformer2DModel
 from qwenimage.qwen_fa3_processor import QwenDoubleStreamAttnProcessorFA3
@@ -120,6 +118,7 @@ pipe = QwenImageEditPlusPipeline.from_pretrained(
     torch_dtype=dtype,
 ).to(device)
 
+# Apply FA3 Optimization
 try:
     pipe.transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
     print("Flash Attention 3 Processor set successfully.")
@@ -129,9 +128,8 @@ except Exception as e:
 MAX_SEED = np.iinfo(np.int32).max
 
 # -------------------------
-# LoRAs + presets
+# LoRA adapters + presets
 # -------------------------
-
 NONE_LORA = "None"
 
 ADAPTER_SPECS = {
@@ -151,6 +149,8 @@ ADAPTER_SPECS = {
     },
     "AnyPose": {
         "type": "package",
+        "requires_two_images": True,  # <-- multi-input
+        "image2_label": "Upload Pose Reference (Image 2)",
         "parts": [
             {
                 "repo": "lilylilith/AnyPose",
@@ -182,10 +182,13 @@ ADAPTER_SPECS = {
     },
     "BFS-Best-FaceSwap": {
         "type": "single",
+        "requires_two_images": True,  # <-- multi-input (Head V5 uses inverted order: body first, face second)
+        "image2_label": "Upload Head/Face Donor (Image 2)",
         "repo": "Alissonerdx/BFS-Best-Face-Swap",
         "weights": "bfs_head_v5_2511_merged_version_rank_16_fp16.safetensors",
         "adapter_name": "BFS-Best-Faceswap",
         "strength": 1.0,
+        "needs_alpha_fix": True,  # <-- apply alpha fallback for this LoRA
     },
     "Multiple-Angles": {
         "type": "single",
@@ -262,29 +265,12 @@ LORA_PRESET_PROMPTS = {
     "BFS-Best-FaceSwap": "head_swap: start with Picture 1 as the base image, keeping its lighting, environment, and background. remove the head from Picture 1 completely and replace it with the head from Picture 2, strictly preserving the hair, eye color, and nose structure of Picture 2. copy the eye direction, head rotation, and micro-expressions from Picture 1. high quality, sharp details, 4k",
 }
 
-# Which LoRAs require 2 images (and how to label them in UI)
-# AnyPose: image1=character/base, image2=pose reference  [oai_citation:2‡huggingface.co](https://huggingface.co/lilylilith/AnyPose)
-# BFS Head V5: inverted order -> image1=body/base, image2=face/head donor  [oai_citation:3‡huggingface.co](https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap)
-MULTI_INPUT_SPECS = {
-    "AnyPose": {
-        "image1_label": "Image 1 (Character / base)",
-        "image2_label": "Image 2 (Pose reference)",
-        "help": "AnyPose needs 2 images: Image 1 is the character/base, Image 2 is the pose you want to copy.",
-    },
-    "BFS-Best-FaceSwap": {
-        "image1_label": "Image 1 (Body / base)",
-        "image2_label": "Image 2 (Face/Head donor)",
-        "help": "BFS Head V5 needs 2 images (inverted order): Image 1 is the body/base, Image 2 is the face/head donor.",
-    },
-}
-
-# Track loaded adapters by adapter_name
+# Track what is currently loaded in memory (adapter_name values)
 LOADED_ADAPTERS = set()
 
 # -------------------------
-# Utility: dimensions / resolution
+# Helpers: resolution
 # -------------------------
-
 def _round8(x: int) -> int:
     return max(8, (int(x) // 8) * 8)
 
@@ -303,42 +289,82 @@ def get_target_long_edge_for_lora(lora_adapter: str) -> int:
     return int(spec.get("target_long_edge", 1024))
 
 # -------------------------
-# UI helpers
+# Helpers: multi-input routing
 # -------------------------
+MULTI_INPUT_LORAS = {"AnyPose", "BFS-Best-FaceSwap"}
 
-def ui_on_lora_change(selected_lora: str, current_prompt: str):
-    # Prompt autofill (only if empty)
-    new_prompt = current_prompt
-    if selected_lora != NONE_LORA:
-        preset = LORA_PRESET_PROMPTS.get(selected_lora, "")
-        if preset and (current_prompt is None or str(current_prompt).strip() == ""):
-            new_prompt = preset
+def lora_requires_two_images(lora_adapter: str) -> bool:
+    return bool(ADAPTER_SPECS.get(lora_adapter, {}).get("requires_two_images", False))
 
-    # Multi-image UI toggles
-    if selected_lora in MULTI_INPUT_SPECS:
-        spec = (MULTI_INPUT_SPECS[selected_lora] or {})
-        img1_label = spec.get("image1_label", "Image 1")
-        img2_label = spec.get("image2_label", "Image 2")
-        help_txt = spec.get("help", "")
-        return (
-            gr.update(value=new_prompt),
-            gr.update(visible=True, label=img1_label),
-            gr.update(visible=True, label=img2_label),
-            gr.update(visible=True, value=help_txt),
-        )
+def image2_label_for_lora(lora_adapter: str) -> str:
+    return str(ADAPTER_SPECS.get(lora_adapter, {}).get("image2_label", "Upload Reference (Image 2)"))
 
-    # Default: single image only
-    return (
-        gr.update(value=new_prompt),
-        gr.update(visible=True, label="Upload Image"),
-        gr.update(visible=False),
-        gr.update(visible=False, value=""),
-    )
+def prepare_pipe_images(lora_adapter: str, img1: Image.Image, img2: Image.Image | None):
+    """
+    Returns:
+      - single PIL image for normal LoRAs
+      - [img1, img2] for multi-input LoRAs (Image 1 base/body, Image 2 reference/donor)
+    """
+    if lora_requires_two_images(lora_adapter):
+        if img2 is None:
+            raise gr.Error("This LoRA needs two images. Please upload Image 2 as well.")
+        return [img1, img2]
+    return img1
 
 # -------------------------
-# LoRA loading + activation
+# Helpers: BFS alpha fix (for 'img_in.alpha' KeyError)
 # -------------------------
+def _inject_missing_alpha_keys(state_dict: dict) -> dict:
+    """
+    Diffusers' Qwen LoRA converter expects '<module>.alpha' keys.
+    If they're missing, we assume alpha = rank (neutral scaling).
+    """
+    # Find bases from lora_down weights like: 'img_in.lora_down.weight'
+    bases = {}
+    for k, v in state_dict.items():
+        if not isinstance(v, torch.Tensor):
+            continue
+        if k.endswith(".lora_down.weight"):
+            base = k[: -len(".lora_down.weight")]
+            # rank is first dim of lora_down
+            rank = int(v.shape[0]) if v.ndim >= 1 else 1
+            bases[base] = rank
 
+    # Inject missing alpha keys
+    for base, rank in bases.items():
+        alpha_key = f"{base}.alpha"
+        if alpha_key not in state_dict:
+            state_dict[alpha_key] = torch.tensor(float(rank), dtype=torch.float32)
+
+    return state_dict
+
+def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: str, needs_alpha_fix: bool = False):
+    """
+    Normal: pipe.load_lora_weights(repo, weight_name=..., adapter_name=...)
+    Fallback (for BFS): download safetensors, inject missing *.alpha keys, then load via dict.
+    """
+    try:
+        pipe.load_lora_weights(repo, weight_name=weight_name, adapter_name=adapter_name)
+        return
+
+    except KeyError as e:
+        # If Diffusers conversion expects missing alpha keys (e.g. 'img_in.alpha'), patch and retry.
+        if not needs_alpha_fix:
+            raise
+
+        print(f"⚠️ LoRA load KeyError: {e}. Applying alpha-key fallback and retrying...")
+        local_path = hf_hub_download(repo_id=repo, filename=weight_name)
+        sd = safetensors_load_file(local_path)
+
+        sd = _inject_missing_alpha_keys(sd)
+
+        # Loading from dict still goes through conversion, but now the required alpha keys exist.
+        pipe.load_lora_weights(sd, adapter_name=adapter_name)
+        return
+
+# -------------------------
+# LoRA loading (single/package) with strengths
+# -------------------------
 def _ensure_loaded_and_get_active_adapters(selected_lora: str):
     spec = ADAPTER_SPECS.get(selected_lora)
     if not spec:
@@ -361,7 +387,12 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
             if adapter_name not in LOADED_ADAPTERS:
                 print(f"--- Downloading and Loading Adapter Part: {selected_lora} / {adapter_name} ---")
                 try:
-                    pipe.load_lora_weights(repo, weight_name=weights, adapter_name=adapter_name)
+                    _load_lora_weights_with_fallback(
+                        repo=repo,
+                        weight_name=weights,
+                        adapter_name=adapter_name,
+                        needs_alpha_fix=bool(part.get("needs_alpha_fix", False)),
+                    )
                     LOADED_ADAPTERS.add(adapter_name)
                 except Exception as e:
                     raise gr.Error(f"Failed to load adapter part {selected_lora}/{adapter_name}: {e}")
@@ -376,11 +407,17 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
         weights = spec["weights"]
         adapter_name = spec["adapter_name"]
         strength = float(spec.get("strength", 1.0))
+        needs_alpha_fix = bool(spec.get("needs_alpha_fix", False))
 
         if adapter_name not in LOADED_ADAPTERS:
             print(f"--- Downloading and Loading Adapter: {selected_lora} ---")
             try:
-                pipe.load_lora_weights(repo, weight_name=weights, adapter_name=adapter_name)
+                _load_lora_weights_with_fallback(
+                    repo=repo,
+                    weight_name=weights,
+                    adapter_name=adapter_name,
+                    needs_alpha_fix=needs_alpha_fix,
+                )
                 LOADED_ADAPTERS.add(adapter_name)
             except Exception as e:
                 raise gr.Error(f"Failed to load adapter {selected_lora}: {e}")
@@ -393,9 +430,31 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
     return adapter_names, adapter_weights
 
 # -------------------------
+# UI change handlers
+# -------------------------
+def on_lora_change_ui(selected_lora, current_prompt):
+    # Prompt preset (only fill if empty)
+    if selected_lora != NONE_LORA:
+        preset = LORA_PRESET_PROMPTS.get(selected_lora, "")
+        if preset and (current_prompt is None or str(current_prompt).strip() == ""):
+            prompt_update = gr.update(value=preset)
+        else:
+            prompt_update = gr.update(value=current_prompt)
+    else:
+        prompt_update = gr.update(value=current_prompt)
+
+    # Image2 visibility/label
+    if selected_lora in MULTI_INPUT_LORAS:
+        img2_update = gr.update(visible=True, label=image2_label_for_lora(selected_lora))
+    else:
+        # hide and clear image2 to avoid stale usage
+        img2_update = gr.update(visible=False, value=None, label="Upload Reference (Image 2)")
+
+    return prompt_update, img2_update
+
+# -------------------------
 # Inference
 # -------------------------
-
 @spaces.GPU
 def infer(
     input_image_1,
@@ -415,12 +474,7 @@ def infer(
     if input_image_1 is None:
         raise gr.Error("Please upload Image 1.")
 
-    # Determine whether we need a second image
-    needs_two = lora_adapter in MULTI_INPUT_SPECS
-    if needs_two and input_image_2 is None:
-        raise gr.Error("This LoRA needs Image 2. Please upload Image 2 as well.")
-
-    # Handle "None" LoRA
+    # Handle "None"
     if lora_adapter == NONE_LORA:
         try:
             pipe.set_adapters([], adapter_weights=[])
@@ -435,7 +489,6 @@ def infer(
         seed = random.randint(0, MAX_SEED)
 
     generator = torch.Generator(device=device).manual_seed(seed)
-
     negative_prompt = (
         "worst quality, low quality, bad anatomy, bad hands, text, error, missing fingers, "
         "extra digit, fewer digits, cropped, jpeg artifacts, signature, watermark, username, blurry"
@@ -444,21 +497,16 @@ def infer(
     img1 = input_image_1.convert("RGB")
     img2 = input_image_2.convert("RGB") if input_image_2 is not None else None
 
-    # Resolution based on Image 1 (base/body)
+    # Multi-input vs single-input
+    pipe_images = prepare_pipe_images(lora_adapter, img1, img2)
+
+    # Resolution from Image 1 (base/body/target) + optional Upscale2K bump
     target_long_edge = get_target_long_edge_for_lora(lora_adapter)
     width, height = compute_dimensions(img1, target_long_edge)
 
-    # Build image input for pipeline
-    if needs_two:
-        # AnyPose expects: [image1(character/base), image2(pose)]  [oai_citation:4‡huggingface.co](https://huggingface.co/lilylilith/AnyPose)
-        # BFS Head V5 expects: [image1(body/base), image2(face)] inverted order  [oai_citation:5‡huggingface.co](https://huggingface.co/Alissonerdx/BFS-Best-Face-Swap)
-        pipe_image = [img1, img2]
-    else:
-        pipe_image = img1
-
     try:
         result = pipe(
-            image=pipe_image,
+            image=pipe_images,
             prompt=prompt,
             negative_prompt=negative_prompt,
             height=height,
@@ -467,7 +515,6 @@ def infer(
             generator=generator,
             true_cfg_scale=guidance_scale,
         ).images[0]
-
         return result, seed
 
     finally:
@@ -476,19 +523,19 @@ def infer(
             torch.cuda.empty_cache()
 
 @spaces.GPU
-def infer_example(input_image_1, input_image_2, prompt, lora_adapter):
-    if input_image_1 is None:
+def infer_example(input_image, prompt, lora_adapter):
+    if input_image is None:
         return None, 0
-
+    input_pil = input_image.convert("RGB")
     guidance_scale = 1.0
     steps = 4
-    result, seed = infer(input_image_1, input_image_2, prompt, lora_adapter, 0, True, guidance_scale, steps)
+    # Examples never supply Image 2; your example list also doesn't include AnyPose/BFS.
+    result, seed = infer(input_pil, None, prompt, lora_adapter, 0, True, guidance_scale, steps)
     return result, seed
 
 # -------------------------
 # UI
 # -------------------------
-
 css = """
 #col-container {
     margin: 0 auto;
@@ -508,10 +555,8 @@ with gr.Blocks() as demo:
 
         with gr.Row(equal_height=True):
             with gr.Column():
-                input_image_1 = gr.Image(label="Upload Image", type="pil", height=290)
-                input_image_2 = gr.Image(label="Image 2 (only for certain LoRAs)", type="pil", height=290, visible=False)
-
-                multi_help = gr.Markdown(value="", visible=False)
+                input_image_1 = gr.Image(label="Upload Image 1 (Base / Target)", type="pil", height=290)
+                input_image_2 = gr.Image(label="Upload Reference (Image 2)", type="pil", height=290, visible=False)
 
                 prompt = gr.Text(
                     label="Edit Prompt",
@@ -538,35 +583,34 @@ with gr.Blocks() as demo:
                     guidance_scale = gr.Slider(label="Guidance Scale", minimum=1.0, maximum=10.0, step=0.1, value=1.0)
                     steps = gr.Slider(label="Inference Steps", minimum=1, maximum=50, step=1, value=4)
 
-        # LoRA change: prompt autofill + toggle 2nd image visibility/labels
+        # On LoRA selection: preset prompt + toggle Image 2
         lora_adapter.change(
-            fn=ui_on_lora_change,
+            fn=on_lora_change_ui,
             inputs=[lora_adapter, prompt],
-            outputs=[prompt, input_image_1, input_image_2, multi_help],
+            outputs=[prompt, input_image_2],
         )
 
-        # Examples now include Image 2 as well (kept as duplicate for single-image examples)
         gr.Examples(
             examples=[
-                ["examples/1.jpg", "examples/1.jpg", "Transform into anime.", "Photo-to-Anime"],
-                ["examples/5.jpg", "examples/5.jpg", "Remove shadows and relight the image using soft lighting.", "Light-Restoration"],
-                ["examples/4.jpg", "examples/4.jpg", "Use a subtle golden-hour filter with smooth light diffusion.", "Relight"],
-                ["examples/2.jpeg", "examples/2.jpeg", "Rotate the camera 45 degrees to the left.", "Multiple-Angles"],
-                ["examples/12.jpg", "examples/12.jpg", "flatcolor Desaturate the image and lower the contrast to create a flat, ungraded look similar to a camera log profile. Preserve details in the highlights and shadows.", "Flat-Log"],
-                ["examples/7.jpg", "examples/7.jpg", "Light source from the Right Rear", "Multi-Angle-Lighting"],
-                ["examples/10.jpeg", "examples/10.jpeg", "Upscale the image.", "Upscale-Image"],
-                ["examples/7.jpg", "examples/7.jpg", "Light source from the Below", "Multi-Angle-Lighting"],
-                ["examples/2.jpeg", "examples/2.jpeg", "Switch the camera to a top-down right corner view.", "Multiple-Angles"],
-                ["examples/9.jpg", "examples/9.jpg", "The camera moves slightly forward as sunlight breaks through the clouds, casting a soft glow around the character's silhouette in the mist. Realistic cinematic style, atmospheric depth.", "Next-Scene"],
-                ["examples/8.jpg", "examples/8.jpg", "Make the subjects skin details more prominent and natural.", "Edit-Skin"],
-                ["examples/6.jpg", "examples/6.jpg", "Switch the camera to a bottom-up view.", "Multiple-Angles"],
-                ["examples/6.jpg", "examples/6.jpg", "Rotate the camera 180 degrees upside down.", "Multiple-Angles"],
-                ["examples/4.jpg", "examples/4.jpg", "Rotate the camera 45 degrees to the right.", "Multiple-Angles"],
-                ["examples/4.jpg", "examples/4.jpg", "Switch the camera to a top-down view.", "Multiple-Angles"],
-                ["examples/4.jpg", "examples/4.jpg", "Switch the camera to a wide-angle lens.", "Multiple-Angles"],
-                ["examples/11.jpg", "examples/11.jpg", "Upscale this picture to 4K resolution.", "Upscale2K"],
+                ["examples/1.jpg", "Transform into anime.", "Photo-to-Anime"],
+                ["examples/5.jpg", "Remove shadows and relight the image using soft lighting.", "Light-Restoration"],
+                ["examples/4.jpg", "Use a subtle golden-hour filter with smooth light diffusion.", "Relight"],
+                ["examples/2.jpeg", "Rotate the camera 45 degrees to the left.", "Multiple-Angles"],
+                ["examples/12.jpg", "flatcolor Desaturate the image and lower the contrast to create a flat, ungraded look similar to a camera log profile. Preserve details in the highlights and shadows.", "Flat-Log"],
+                ["examples/7.jpg", "Light source from the Right Rear", "Multi-Angle-Lighting"],
+                ["examples/10.jpeg", "Upscale the image.", "Upscale-Image"],
+                ["examples/7.jpg", "Light source from the Below", "Multi-Angle-Lighting"],
+                ["examples/2.jpeg", "Switch the camera to a top-down right corner view.", "Multiple-Angles"],
+                ["examples/9.jpg", "The camera moves slightly forward as sunlight breaks through the clouds, casting a soft glow around the character's silhouette in the mist. Realistic cinematic style, atmospheric depth.", "Next-Scene"],
+                ["examples/8.jpg", "Make the subjects skin details more prominent and natural.", "Edit-Skin"],
+                ["examples/6.jpg", "Switch the camera to a bottom-up view.", "Multiple-Angles"],
+                ["examples/6.jpg", "Rotate the camera 180 degrees upside down.", "Multiple-Angles"],
+                ["examples/4.jpg", "Rotate the camera 45 degrees to the right.", "Multiple-Angles"],
+                ["examples/4.jpg", "Switch the camera to a top-down view.", "Multiple-Angles"],
+                ["examples/4.jpg", "Switch the camera to a wide-angle lens.", "Multiple-Angles"],
+                ["examples/11.jpg", "Upscale this picture to 4K resolution.", "Upscale2K"],
             ],
-            inputs=[input_image_1, input_image_2, prompt, lora_adapter],
+            inputs=[input_image_1, prompt, lora_adapter],
             outputs=[output_image, seed],
             fn=infer_example,
             cache_examples=False,
