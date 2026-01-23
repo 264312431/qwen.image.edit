@@ -518,7 +518,7 @@ def on_lora_change_ui(selected_lora, current_prompt):
 def infer(
     input_image_1,
     input_image_2,
-    input_images_extra,  # <-- NEW: multi-image box (Gallery)
+    input_images_extra,  # NEW: gallery multi-image box
     prompt,
     lora_adapter,
     seed,
@@ -658,7 +658,6 @@ with gr.Blocks() as demo:
             with gr.Column():
                 output_image = gr.Image(label="Output Image", interactive=False, format="png", height=353)
 
-               /block: 
                 with gr.Row():
                     lora_choices = [NONE_LORA] + list(ADAPTER_SPECS.keys())
                     lora_adapter = gr.Dropdown(
@@ -720,7 +719,7 @@ with gr.Blocks() as demo:
         inputs=[
             input_image_1,
             input_image_2,
-            input_images_extra,  # <-- NEW
+            input_images_extra,  # NEW
             prompt,
             lora_adapter,
             seed,
