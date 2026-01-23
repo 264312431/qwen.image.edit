@@ -33,6 +33,7 @@ colors.orange_red = colors.Color(
     c950="#802200",
 )
 
+
 class OrangeRedTheme(Soft):
     def __init__(
         self,
@@ -42,10 +43,14 @@ class OrangeRedTheme(Soft):
         neutral_hue: colors.Color | str = colors.slate,
         text_size: sizes.Size | str = sizes.text_lg,
         font: fonts.Font | str | Iterable[fonts.Font | str] = (
-            fonts.GoogleFont("Outfit"), "Arial", "sans-serif",
+            fonts.GoogleFont("Outfit"),
+            "Arial",
+            "sans-serif",
         ),
         font_mono: fonts.Font | str | Iterable[fonts.Font | str] = (
-            fonts.GoogleFont("IBM Plex Mono"), "ui-monospace", "monospace",
+            fonts.GoogleFont("IBM Plex Mono"),
+            "ui-monospace",
+            "monospace",
         ),
     ):
         super().__init__(
@@ -83,6 +88,7 @@ class OrangeRedTheme(Soft):
             color_accent_soft="*primary_100",
             block_label_background_fill="*primary_200",
         )
+
 
 orange_red_theme = OrangeRedTheme()
 
@@ -279,8 +285,10 @@ LOADED_ADAPTERS = set()
 # Helpers: resolution
 # ============================================================
 
+
 def _round8(x: int) -> int:
     return max(8, (int(x) // 8) * 8)
+
 
 def compute_dimensions(image: Image.Image, long_edge: int) -> tuple[int, int]:
     w, h = image.size
@@ -292,37 +300,61 @@ def compute_dimensions(image: Image.Image, long_edge: int) -> tuple[int, int]:
         new_w = int(round(long_edge * (w / h)))
     return _round8(new_w), _round8(new_h)
 
+
 def get_target_long_edge_for_lora(lora_adapter: str) -> int:
     spec = ADAPTER_SPECS.get(lora_adapter, {})
     return int(spec.get("target_long_edge", 1024))
+
 
 # ============================================================
 # Helpers: multi-input routing
 # ============================================================
 
+
 def lora_requires_two_images(lora_adapter: str) -> bool:
     return bool(ADAPTER_SPECS.get(lora_adapter, {}).get("requires_two_images", False))
+
 
 def image2_label_for_lora(lora_adapter: str) -> str:
     return str(ADAPTER_SPECS.get(lora_adapter, {}).get("image2_label", "Upload Reference (Image 2)"))
 
-def prepare_pipe_images(lora_adapter: str, img1: Image.Image, img2: Optional[Image.Image]):
+
+def build_labeled_images(
+    img1: Image.Image,
+    img2: Optional[Image.Image],
+    extra_imgs: Optional[list[Image.Image]],
+) -> dict[str, Image.Image]:
     """
-    For multi-input LoRAs:
-      - AnyPose: [img1(base/subject), img2(pose reference)]
-      - BFS:     [img1(body/base), img2(head donor)]
-    Otherwise:
-      - single image
+    Creates labels image_1, image_2, image_3... based on what is actually uploaded:
+      - img1 is always image_1
+      - img2 becomes image_2 only if present
+      - extras start immediately after the last present base box
+    The pipeline receives images in this exact order.
     """
-    if lora_requires_two_images(lora_adapter):
-        if img2 is None:
-            raise gr.Error("This LoRA needs two images. Please upload Image 2 as well.")
-        return [img1, img2]
-    return img1
+    labeled: dict[str, Image.Image] = {}
+    idx = 1
+
+    labeled[f"image_{idx}"] = img1
+    idx += 1
+
+    if img2 is not None:
+        labeled[f"image_{idx}"] = img2
+        idx += 1
+
+    if extra_imgs:
+        for im in extra_imgs:
+            if im is None:
+                continue
+            labeled[f"image_{idx}"] = im
+            idx += 1
+
+    return labeled
+
 
 # ============================================================
 # Helpers: BFS alpha key fix
 # ============================================================
+
 
 def _inject_missing_alpha_keys(state_dict: dict) -> dict:
     """
@@ -359,6 +391,7 @@ def _inject_missing_alpha_keys(state_dict: dict) -> dict:
 
     return state_dict
 
+
 def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: str, needs_alpha_fix: bool = False):
     """
     Normal path: pipe.load_lora_weights(repo, weight_name=..., adapter_name=...)
@@ -379,9 +412,11 @@ def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: 
         pipe.load_lora_weights(sd, adapter_name=adapter_name)
         return
 
+
 # ============================================================
 # LoRA loader: single/package + strengths
 # ============================================================
+
 
 def _ensure_loaded_and_get_active_adapters(selected_lora: str):
     spec = ADAPTER_SPECS.get(selected_lora)
@@ -448,9 +483,11 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
 
     return adapter_names, adapter_weights
 
+
 # ============================================================
 # UI handlers
 # ============================================================
+
 
 def on_lora_change_ui(selected_lora, current_prompt):
     # Preset prompt (fill only if empty)
@@ -471,14 +508,17 @@ def on_lora_change_ui(selected_lora, current_prompt):
 
     return prompt_update, img2_update
 
+
 # ============================================================
 # Inference
 # ============================================================
+
 
 @spaces.GPU
 def infer(
     input_image_1,
     input_image_2,
+    input_images_extra,  # <-- NEW: multi-image box (Gallery)
     prompt,
     lora_adapter,
     seed,
@@ -517,9 +557,27 @@ def infer(
     img1 = input_image_1.convert("RGB")
     img2 = input_image_2.convert("RGB") if input_image_2 is not None else None
 
-    pipe_images = prepare_pipe_images(lora_adapter, img1, img2)
+    # Normalize extra images (Gallery) to a list of PIL RGB images
+    extra_imgs: list[Image.Image] = []
+    if input_images_extra:
+        for im in input_images_extra:
+            if im is None:
+                continue
+            extra_imgs.append(im.convert("RGB"))
 
-    # Resolution derived from Image 1 (base/body/target); Upscale2K bumps long edge
+    # Enforce existing 2-image LoRA behavior (image_1 + image_2 required)
+    if lora_requires_two_images(lora_adapter) and img2 is None:
+        raise gr.Error("This LoRA needs two images. Please upload Image 2 as well.")
+
+    # Label images as image_1, image_2, image_3... where extras start after whatever exists in the base boxes
+    labeled = build_labeled_images(img1, img2, extra_imgs)
+
+    # Pass to pipeline in labeled order. Keep single-image call when only one is present.
+    pipe_images = list(labeled.values())
+    if len(pipe_images) == 1:
+        pipe_images = pipe_images[0]
+
+    # Resolution derived from Image 1 (base/body/target)
     target_long_edge = get_target_long_edge_for_lora(lora_adapter)
     width, height = compute_dimensions(img1, target_long_edge)
 
@@ -540,6 +598,7 @@ def infer(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+
 @spaces.GPU
 def infer_example(input_image, prompt, lora_adapter):
     if input_image is None:
@@ -547,9 +606,10 @@ def infer_example(input_image, prompt, lora_adapter):
     input_pil = input_image.convert("RGB")
     guidance_scale = 1.0
     steps = 4
-    # Examples don't supply Image 2; and example list doesn't include AnyPose/BFS.
-    result, seed = infer(input_pil, None, prompt, lora_adapter, 0, True, guidance_scale, steps)
+    # Examples don't supply Image 2 or extra images; and example list doesn't include AnyPose/BFS.
+    result, seed = infer(input_pil, None, None, prompt, lora_adapter, 0, True, guidance_scale, steps)
     return result, seed
+
 
 # ============================================================
 # UI
@@ -577,6 +637,16 @@ with gr.Blocks() as demo:
                 input_image_1 = gr.Image(label="Upload Image 1 (Base / Target)", type="pil", height=290)
                 input_image_2 = gr.Image(label="Upload Reference (Image 2)", type="pil", height=290, visible=False)
 
+                # NEW: multi-image input box (supports multiple images)
+                input_images_extra = gr.Gallery(
+                    label="Upload Additional Images (auto-indexed after Image 1/2)",
+                    type="pil",
+                    height=290,
+                    columns=4,
+                    rows=2,
+                    interactive=True,
+                )
+
                 prompt = gr.Text(
                     label="Edit Prompt",
                     show_label=True,
@@ -588,6 +658,7 @@ with gr.Blocks() as demo:
             with gr.Column():
                 output_image = gr.Image(label="Output Image", interactive=False, format="png", height=353)
 
+               /block: 
                 with gr.Row():
                     lora_choices = [NONE_LORA] + list(ADAPTER_SPECS.keys())
                     lora_adapter = gr.Dropdown(
@@ -615,12 +686,20 @@ with gr.Blocks() as demo:
                 ["examples/5.jpg", "Remove shadows and relight the image using soft lighting.", "Light-Restoration"],
                 ["examples/4.jpg", "Use a subtle golden-hour filter with smooth light diffusion.", "Relight"],
                 ["examples/2.jpeg", "Rotate the camera 45 degrees to the left.", "Multiple-Angles"],
-                ["examples/12.jpg", "flatcolor Desaturate the image and lower the contrast to create a flat, ungraded look similar to a camera log profile. Preserve details in the highlights and shadows.", "Flat-Log"],
+                [
+                    "examples/12.jpg",
+                    "flatcolor Desaturate the image and lower the contrast to create a flat, ungraded look similar to a camera log profile. Preserve details in the highlights and shadows.",
+                    "Flat-Log",
+                ],
                 ["examples/7.jpg", "Light source from the Right Rear", "Multi-Angle-Lighting"],
                 ["examples/10.jpeg", "Upscale the image.", "Upscale-Image"],
                 ["examples/7.jpg", "Light source from the Below", "Multi-Angle-Lighting"],
                 ["examples/2.jpeg", "Switch the camera to a top-down right corner view.", "Multiple-Angles"],
-                ["examples/9.jpg", "The camera moves slightly forward as sunlight breaks through the clouds, casting a soft glow around the character's silhouette in the mist. Realistic cinematic style, atmospheric depth.", "Next-Scene"],
+                [
+                    "examples/9.jpg",
+                    "The camera moves slightly forward as sunlight breaks through the clouds, casting a soft glow around the character's silhouette in the mist. Realistic cinematic style, atmospheric depth.",
+                    "Next-Scene",
+                ],
                 ["examples/8.jpg", "Make the subjects skin details more prominent and natural.", "Edit-Skin"],
                 ["examples/6.jpg", "Switch the camera to a bottom-up view.", "Multiple-Angles"],
                 ["examples/6.jpg", "Rotate the camera 180 degrees upside down.", "Multiple-Angles"],
@@ -638,7 +717,17 @@ with gr.Blocks() as demo:
 
     run_button.click(
         fn=infer,
-        inputs=[input_image_1, input_image_2, prompt, lora_adapter, seed, randomize_seed, guidance_scale, steps],
+        inputs=[
+            input_image_1,
+            input_image_2,
+            input_images_extra,  # <-- NEW
+            prompt,
+            lora_adapter,
+            seed,
+            randomize_seed,
+            guidance_scale,
+            steps,
+        ],
         outputs=[output_image, seed],
     )
 
