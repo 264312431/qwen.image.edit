@@ -102,6 +102,7 @@ orange_red_theme = OrangeRedTheme()
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+print("===== Application Startup =====")
 print("CUDA_VISIBLE_DEVICES=", os.environ.get("CUDA_VISIBLE_DEVICES"))
 print("torch.__version__ =", torch.__version__)
 print("torch.version.cuda =", torch.version.cuda)
@@ -113,7 +114,7 @@ if torch.cuda.is_available():
 print("Using device:", device)
 
 # ============================================================
-# Pipeline imports (keep your existing transformer class)
+# Pipeline imports (KEEP your existing transformer class)
 # ============================================================
 
 from diffusers import FlowMatchEulerDiscreteScheduler  # noqa: F401
@@ -227,11 +228,11 @@ def ensure_aio_cached_ui(version: str):
     try:
         version = version or DEFAULT_AIO_VERSION
         if version in _CACHED_AIO_VERSIONS:
-            return gr.update(value=f"✅ Cached {version} (ready)")
+            return gr.update(value=f"✅ Cached **{version}** (on disk)")
 
         print(f"⬇️  Caching AIO version on CPU: {version}")
         ensure_aio_cached(version)
-        return gr.update(value=f"✅ Cached {version} (ready)")
+        return gr.update(value=f"✅ Cached **{version}** (on disk)")
     except Exception as e:
         print("❌ Cache step failed:\n", traceback.format_exc())
         raise gr.Error(f"Cache failed for {version}: {e}")
@@ -263,16 +264,22 @@ def _apply_fa3_if_possible():
 
 # ============================================================
 # Build pipeline once (default version at startup)
+#   IMPORTANT: do NOT use device_map="cuda" here.
+#   Load transformer on CPU, then move whole pipeline to GPU normally.
 # ============================================================
+
+print(f"📦 Loading AIO transformer: {AIO_REPO_ID} / {DEFAULT_AIO_VERSION}/transformer (CPU -> then move to cuda)")
+
+_default_transformer = QwenImageTransformer2DModel.from_pretrained(
+    AIO_REPO_ID,
+    subfolder=f"{DEFAULT_AIO_VERSION}/transformer",
+    torch_dtype=dtype,
+    # NO device_map here
+)
 
 pipe = QwenImageEditPlusPipeline.from_pretrained(
     "Qwen/Qwen-Image-Edit-2511",
-    transformer=QwenImageTransformer2DModel.from_pretrained(
-        AIO_REPO_ID,
-        subfolder=f"{DEFAULT_AIO_VERSION}/transformer",
-        torch_dtype=dtype,
-        device_map="cuda",  # keep your existing setup
-    ),
+    transformer=_default_transformer,
     torch_dtype=dtype,
 ).to(device)
 
@@ -629,8 +636,38 @@ def _unload_all_loras():
 
 
 # ============================================================
-# AIO switch (GPU, local cache only)
+# AIO switch (GPU, local cache only) — SAFER SWAP
 # ============================================================
+
+
+def _remove_transformer_from_pipe():
+    """Best-effort remove transformer references so GC can free VRAM."""
+    try:
+        if hasattr(pipe, "_modules") and "transformer" in pipe._modules:
+            pipe._modules.pop("transformer", None)
+    except Exception:
+        pass
+    try:
+        pipe.transformer = None
+    except Exception:
+        pass
+
+
+def _register_transformer_in_pipe(new_t):
+    """Register transformer the diffusers way when possible."""
+    try:
+        if hasattr(pipe, "register_modules"):
+            pipe.register_modules(transformer=new_t)
+            return
+    except Exception:
+        pass
+    # fallback
+    pipe.transformer = new_t
+    try:
+        if hasattr(pipe, "_modules"):
+            pipe._modules["transformer"] = new_t
+    except Exception:
+        pass
 
 
 def _switch_aio_version_local_only(target_version: str, current_loaded: str) -> str:
@@ -649,42 +686,30 @@ def _switch_aio_version_local_only(target_version: str, current_loaded: str) -> 
 
         print(f"🔁 Switching AIO transformer to: {AIO_REPO_ID} / {target_version}/transformer (local-only)")
 
+        # Detach LoRAs first (keeps swap cleaner)
         _unload_all_loras()
 
+        # Drop old transformer refs and free VRAM WITHOUT copying back to CPU
         old_t = getattr(pipe, "transformer", None)
-
-        # Drop module registry refs so old transformer can be freed
-        try:
-            if hasattr(pipe, "_modules") and "transformer" in pipe._modules:
-                pipe._modules.pop("transformer", None)
-        except Exception:
-            pass
-
-        try:
-            pipe.transformer = None
-        except Exception:
-            pass
-
+        _remove_transformer_from_pipe()
         if old_t is not None:
             try:
-                old_t.to("cpu")
+                del old_t
             except Exception:
                 pass
-            del old_t
 
         _hard_cuda_cleanup()
 
+        # Load new transformer on CPU (from local cache), then move to GPU normally
         new_t = QwenImageTransformer2DModel.from_pretrained(
             AIO_REPO_ID,
             subfolder=f"{target_version}/transformer",
             torch_dtype=dtype,
             local_files_only=True,
-        ).to(device)
+        )
+        new_t = new_t.to(device)
 
-        try:
-            pipe.add_module("transformer", new_t)
-        except Exception:
-            pipe.transformer = new_t
+        _register_transformer_in_pipe(new_t)
 
         _apply_fa3_if_possible()
         _hard_cuda_cleanup()
@@ -785,18 +810,19 @@ def infer(
         target_long_edge = get_target_long_edge_for_lora(lora_adapter)
         width, height = compute_dimensions(img1, target_long_edge)
 
-        result = pipe(
-            image=pipe_images,
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            height=height,
-            width=width,
-            num_inference_steps=steps,
-            generator=generator,
-            true_cfg_scale=guidance_scale,
-        ).images[0]
+        with torch.inference_mode():
+            result = pipe(
+                image=pipe_images,
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                height=height,
+                width=width,
+                num_inference_steps=steps,
+                generator=generator,
+                true_cfg_scale=guidance_scale,
+            ).images[0]
 
-        status = f"✅ Loaded: **{new_loaded}** | Cached: **{aio_version}**"
+        status = f"✅ Loaded: **{new_loaded}** | Selected: **{aio_version}**"
         return result, seed, new_loaded, gr.update(value=status)
     except Exception:
         print("❌ Infer failed:\n", traceback.format_exc())
@@ -812,7 +838,7 @@ def infer_example(input_image, prompt, lora_adapter, loaded_version_state):
     input_pil = input_image.convert("RGB")
     guidance_scale = 1.0
     steps = 4
-    # Examples: no switching
+    # Examples: run with currently loaded transformer (no switch)
     result, seed, new_loaded, _ = infer(
         loaded_version_state,
         loaded_version_state,
