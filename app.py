@@ -113,7 +113,7 @@ if torch.cuda.is_available():
 print("Using device:", device)
 
 # ============================================================
-# Pipeline
+# Pipeline imports (keep your existing transformer class)
 # ============================================================
 
 from diffusers import FlowMatchEulerDiscreteScheduler  # noqa: F401
@@ -124,16 +124,20 @@ from qwenimage.qwen_fa3_processor import QwenDoubleStreamAttnProcessorFA3
 dtype = torch.bfloat16
 
 # ============================================================
-# AIO version discovery + caching (CPU) + switching (GPU)
+# AIO versioning
 # ============================================================
 
 AIO_REPO_ID = "Pr0f3ssi0n4ln00b/Phr00t-Qwen-Rapid-AIO"
 DEFAULT_AIO_VERSION = "v19"
-
 _AIO_VER_RE = re.compile(r"^(v\d+)$")
-_AIO_SWITCH_LOCK = threading.Lock()
 
-CURRENT_AIO_VERSION = DEFAULT_AIO_VERSION
+# Cache control (prevents double-download when dropdown+run are both triggered)
+_CACHED_AIO_VERSIONS: set[str] = set()
+_CACHE_LOCKS: dict[str, threading.Lock] = {}
+_CACHE_LOCKS_GUARD = threading.Lock()
+
+# GPU switch lock (prevents concurrent swaps)
+_AIO_SWITCH_LOCK = threading.Lock()
 
 
 def _hard_cuda_cleanup():
@@ -148,6 +152,13 @@ def _hard_cuda_cleanup():
             torch.cuda.ipc_collect()
         except Exception:
             pass
+
+
+def _get_cache_lock(version: str) -> threading.Lock:
+    with _CACHE_LOCKS_GUARD:
+        if version not in _CACHE_LOCKS:
+            _CACHE_LOCKS[version] = threading.Lock()
+        return _CACHE_LOCKS[version]
 
 
 def discover_aio_versions(repo_id: str) -> list[str]:
@@ -178,42 +189,68 @@ def discover_aio_versions(repo_id: str) -> list[str]:
 AVAILABLE_AIO_VERSIONS = discover_aio_versions(AIO_REPO_ID)
 if DEFAULT_AIO_VERSION not in AVAILABLE_AIO_VERSIONS and AVAILABLE_AIO_VERSIONS:
     DEFAULT_AIO_VERSION = AVAILABLE_AIO_VERSIONS[0]
-CURRENT_AIO_VERSION = DEFAULT_AIO_VERSION
 
 
 def ensure_aio_cached(version: str) -> None:
     """
     CPU-only: download all files under vXX/transformer/ into HF cache.
 
-    This prevents long Hub downloads during GPU tasks (which often causes
-    "GPU task aborted" on ZeroGPU).
+    Idempotent + locked per version to avoid duplicate concurrent downloads.
     """
     version = version or DEFAULT_AIO_VERSION
-    sub = f"{version}/transformer"
-    api = HfApi()
+    if version in _CACHED_AIO_VERSIONS:
+        return
 
-    files = api.list_repo_files(repo_id=AIO_REPO_ID, repo_type="model")
-    needed = [f for f in files if f.startswith(sub + "/")]
-    if not needed:
-        raise gr.Error(f"No files found under {sub}/ in {AIO_REPO_ID}")
+    lock = _get_cache_lock(version)
+    with lock:
+        if version in _CACHED_AIO_VERSIONS:
+            return
 
-    for f in needed:
-        hf_hub_download(repo_id=AIO_REPO_ID, filename=f, repo_type="model")
+        sub = f"{version}/transformer"
+        api = HfApi()
+        files = api.list_repo_files(repo_id=AIO_REPO_ID, repo_type="model")
+        needed = [f for f in files if f.startswith(sub + "/")]
+        if not needed:
+            raise gr.Error(f"No files found under {sub}/ in {AIO_REPO_ID}")
+
+        # Download into cache (fast/no-op if already present)
+        for f in needed:
+            hf_hub_download(repo_id=AIO_REPO_ID, filename=f, repo_type="model")
+
+        _CACHED_AIO_VERSIONS.add(version)
 
 
 def ensure_aio_cached_ui(version: str):
     """
     Gradio handler (CPU): cache selected version.
-    Returns status markdown + keeps run button interactive.
     """
     try:
         version = version or DEFAULT_AIO_VERSION
+        if version in _CACHED_AIO_VERSIONS:
+            return gr.update(value=f"✅ Cached {version} (ready)")
+
         print(f"⬇️  Caching AIO version on CPU: {version}")
         ensure_aio_cached(version)
-        return gr.update(value=f"✅ Cached {version} (ready)"), gr.update(interactive=True)
+        return gr.update(value=f"✅ Cached {version} (ready)")
     except Exception as e:
         print("❌ Cache step failed:\n", traceback.format_exc())
         raise gr.Error(f"Cache failed for {version}: {e}")
+
+
+def refresh_aio_versions_ui(current_value: str):
+    global AVAILABLE_AIO_VERSIONS, DEFAULT_AIO_VERSION
+    AVAILABLE_AIO_VERSIONS = discover_aio_versions(AIO_REPO_ID)
+
+    if DEFAULT_AIO_VERSION not in AVAILABLE_AIO_VERSIONS and AVAILABLE_AIO_VERSIONS:
+        DEFAULT_AIO_VERSION = AVAILABLE_AIO_VERSIONS[0]
+
+    if current_value in AVAILABLE_AIO_VERSIONS:
+        new_value = current_value
+    else:
+        new_value = DEFAULT_AIO_VERSION
+
+    status = f"Found {len(AVAILABLE_AIO_VERSIONS)} version(s): {', '.join(AVAILABLE_AIO_VERSIONS)}"
+    return gr.update(choices=AVAILABLE_AIO_VERSIONS, value=new_value), gr.update(value=status)
 
 
 def _apply_fa3_if_possible():
@@ -224,7 +261,10 @@ def _apply_fa3_if_possible():
         print(f"Warning: Could not set FA3 processor: {e}")
 
 
+# ============================================================
 # Build pipeline once (default version at startup)
+# ============================================================
+
 pipe = QwenImageEditPlusPipeline.from_pretrained(
     "Qwen/Qwen-Image-Edit-2511",
     transformer=QwenImageTransformer2DModel.from_pretrained(
@@ -237,6 +277,9 @@ pipe = QwenImageEditPlusPipeline.from_pretrained(
 ).to(device)
 
 _apply_fa3_if_possible()
+
+# mark default as cached (it’s loaded anyway)
+_CACHED_AIO_VERSIONS.add(DEFAULT_AIO_VERSION)
 
 MAX_SEED = np.iinfo(np.int32).max
 
@@ -379,7 +422,6 @@ LORA_PRESET_PROMPTS = {
     "BFS-Best-FaceSwap": "head_swap: start with Picture 1 as the base image, keeping its lighting, environment, and background. remove the head from Picture 1 completely and replace it with the head from Picture 2, strictly preserving the hair, eye color, and nose structure of Picture 2. copy the eye direction, head rotation, and micro-expressions from Picture 1. high quality, sharp details, 4k",
 }
 
-# Track what is currently loaded in memory (adapter_name values)
 LOADED_ADAPTERS = set()
 
 # ============================================================
@@ -421,9 +463,6 @@ def image2_label_for_lora(lora_adapter: str) -> str:
 
 
 def _to_pil_rgb(x) -> Optional[Image.Image]:
-    """
-    Accepts PIL / numpy / (image, caption) tuples from gr.Gallery and returns PIL RGB.
-    """
     if x is None:
         return None
 
@@ -451,7 +490,6 @@ def build_labeled_images(
 ) -> dict[str, Image.Image]:
     labeled: dict[str, Image.Image] = {}
     idx = 1
-
     labeled[f"image_{idx}"] = img1
     idx += 1
 
@@ -512,7 +550,6 @@ def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: 
         local_path = hf_hub_download(repo_id=repo, filename=weight_name)
         sd = safetensors_load_file(local_path)
         sd = _inject_missing_alpha_keys(sd)
-
         pipe.load_lora_weights(sd, adapter_name=adapter_name)
         return
 
@@ -544,18 +581,13 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
 
             if adapter_name not in LOADED_ADAPTERS:
                 print(f"--- Downloading and Loading Adapter Part: {selected_lora} / {adapter_name} ---")
-                try:
-                    _load_lora_weights_with_fallback(
-                        repo=repo,
-                        weight_name=weights,
-                        adapter_name=adapter_name,
-                        needs_alpha_fix=needs_alpha_fix,
-                    )
-                    LOADED_ADAPTERS.add(adapter_name)
-                except Exception as e:
-                    raise gr.Error(f"Failed to load adapter part {selected_lora}/{adapter_name}: {e}")
-            else:
-                print(f"--- Adapter part already loaded: {selected_lora} / {adapter_name} ---")
+                _load_lora_weights_with_fallback(
+                    repo=repo,
+                    weight_name=weights,
+                    adapter_name=adapter_name,
+                    needs_alpha_fix=needs_alpha_fix,
+                )
+                LOADED_ADAPTERS.add(adapter_name)
 
             adapter_names.append(adapter_name)
             adapter_weights.append(strength)
@@ -569,28 +601,18 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
 
         if adapter_name not in LOADED_ADAPTERS:
             print(f"--- Downloading and Loading Adapter: {selected_lora} ---")
-            try:
-                _load_lora_weights_with_fallback(
-                    repo=repo,
-                    weight_name=weights,
-                    adapter_name=adapter_name,
-                    needs_alpha_fix=needs_alpha_fix,
-                )
-                LOADED_ADAPTERS.add(adapter_name)
-            except Exception as e:
-                raise gr.Error(f"Failed to load adapter {selected_lora}: {e}")
-        else:
-            print(f"--- Adapter {selected_lora} is already loaded. ---")
+            _load_lora_weights_with_fallback(
+                repo=repo,
+                weight_name=weights,
+                adapter_name=adapter_name,
+                needs_alpha_fix=needs_alpha_fix,
+            )
+            LOADED_ADAPTERS.add(adapter_name)
 
         adapter_names = [adapter_name]
         adapter_weights = [strength]
 
     return adapter_names, adapter_weights
-
-
-# ============================================================
-# AIO switch (GPU, local cache only; called inside infer)
-# ============================================================
 
 
 def _unload_all_loras():
@@ -606,29 +628,32 @@ def _unload_all_loras():
     LOADED_ADAPTERS.clear()
 
 
-def _switch_aio_version_local_only(version: str):
+# ============================================================
+# AIO switch (GPU, local cache only)
+# ============================================================
+
+
+def _switch_aio_version_local_only(target_version: str, current_loaded: str) -> str:
     """
     Must be called while already inside a GPU task.
     Uses local_files_only=True (assumes ensure_aio_cached ran on CPU first).
+    Returns the new loaded version (or unchanged).
     """
-    global CURRENT_AIO_VERSION
-
-    version = version or DEFAULT_AIO_VERSION
-    if version == CURRENT_AIO_VERSION:
-        return
+    target_version = target_version or DEFAULT_AIO_VERSION
+    if target_version == current_loaded:
+        return current_loaded
 
     with _AIO_SWITCH_LOCK:
-        if version == CURRENT_AIO_VERSION:
-            return
+        if target_version == current_loaded:
+            return current_loaded
 
-        print(f"🔁 Switching AIO transformer to: {AIO_REPO_ID} / {version}/transformer (local-only)")
+        print(f"🔁 Switching AIO transformer to: {AIO_REPO_ID} / {target_version}/transformer (local-only)")
 
-        # LoRAs are transformer-graph dependent
         _unload_all_loras()
 
-        # Detach old transformer strongly
         old_t = getattr(pipe, "transformer", None)
 
+        # Drop module registry refs so old transformer can be freed
         try:
             if hasattr(pipe, "_modules") and "transformer" in pipe._modules:
                 pipe._modules.pop("transformer", None)
@@ -649,10 +674,9 @@ def _switch_aio_version_local_only(version: str):
 
         _hard_cuda_cleanup()
 
-        # Load from local cache only (no downloads inside GPU task)
         new_t = QwenImageTransformer2DModel.from_pretrained(
             AIO_REPO_ID,
-            subfolder=f"{version}/transformer",
+            subfolder=f"{target_version}/transformer",
             torch_dtype=dtype,
             local_files_only=True,
         ).to(device)
@@ -663,9 +687,9 @@ def _switch_aio_version_local_only(version: str):
             pipe.transformer = new_t
 
         _apply_fa3_if_possible()
-
-        CURRENT_AIO_VERSION = version
         _hard_cuda_cleanup()
+
+        return target_version
 
 
 # ============================================================
@@ -674,7 +698,6 @@ def _switch_aio_version_local_only(version: str):
 
 
 def on_lora_change_ui(selected_lora, current_prompt):
-    # Preset prompt (fill only if empty)
     if selected_lora != NONE_LORA:
         preset = LORA_PRESET_PROMPTS.get(selected_lora, "")
         if preset and (current_prompt is None or str(current_prompt).strip() == ""):
@@ -684,29 +707,12 @@ def on_lora_change_ui(selected_lora, current_prompt):
     else:
         prompt_update = gr.update(value=current_prompt)
 
-    # Image2 visibility/label
     if lora_requires_two_images(selected_lora):
         img2_update = gr.update(visible=True, label=image2_label_for_lora(selected_lora))
     else:
         img2_update = gr.update(visible=False, value=None, label="Upload Reference (Image 2)")
 
     return prompt_update, img2_update
-
-
-def refresh_aio_versions_ui(current_value: str):
-    global AVAILABLE_AIO_VERSIONS, DEFAULT_AIO_VERSION
-    AVAILABLE_AIO_VERSIONS = discover_aio_versions(AIO_REPO_ID)
-
-    if DEFAULT_AIO_VERSION not in AVAILABLE_AIO_VERSIONS and AVAILABLE_AIO_VERSIONS:
-        DEFAULT_AIO_VERSION = AVAILABLE_AIO_VERSIONS[0]
-
-    if current_value in AVAILABLE_AIO_VERSIONS:
-        new_value = current_value
-    else:
-        new_value = DEFAULT_AIO_VERSION
-
-    status = f"Found {len(AVAILABLE_AIO_VERSIONS)} version(s): {', '.join(AVAILABLE_AIO_VERSIONS)}"
-    return gr.update(choices=AVAILABLE_AIO_VERSIONS, value=new_value), gr.update(value=status)
 
 
 # ============================================================
@@ -717,6 +723,7 @@ def refresh_aio_versions_ui(current_value: str):
 @spaces.GPU
 def infer(
     aio_version,
+    loaded_version_state,
     input_image_1,
     input_image_2,
     input_images_extra,
@@ -734,11 +741,10 @@ def infer(
         if input_image_1 is None:
             raise gr.Error("Please upload Image 1.")
 
-        # Switch AIO version quickly (local cache only). No downloads here.
-        if aio_version and aio_version != CURRENT_AIO_VERSION:
-            _switch_aio_version_local_only(aio_version)
+        # Switch (local cache only)
+        new_loaded = _switch_aio_version_local_only(aio_version, loaded_version_state)
 
-        # Handle "None"
+        # LoRA handling
         if lora_adapter == NONE_LORA:
             try:
                 pipe.set_adapters([], adapter_weights=[])
@@ -761,7 +767,6 @@ def infer(
         img1 = input_image_1.convert("RGB")
         img2 = input_image_2.convert("RGB") if input_image_2 is not None else None
 
-        # Normalize extra images (Gallery) to PIL RGB
         extra_imgs: list[Image.Image] = []
         if input_images_extra:
             for item in input_images_extra:
@@ -769,18 +774,14 @@ def infer(
                 if pil is not None:
                     extra_imgs.append(pil)
 
-        # Enforce existing 2-image LoRA behavior
         if lora_requires_two_images(lora_adapter) and img2 is None:
             raise gr.Error("This LoRA needs two images. Please upload Image 2 as well.")
 
-        # Label images as image_1, image_2, image_3...
         labeled = build_labeled_images(img1, img2, extra_imgs)
-
         pipe_images = list(labeled.values())
         if len(pipe_images) == 1:
             pipe_images = pipe_images[0]
 
-        # Resolution derived from Image 1
         target_long_edge = get_target_long_edge_for_lora(lora_adapter)
         width, height = compute_dimensions(img1, target_long_edge)
 
@@ -795,8 +796,9 @@ def infer(
             true_cfg_scale=guidance_scale,
         ).images[0]
 
-        return result, seed
-    except Exception as e:
+        status = f"✅ Loaded: **{new_loaded}** | Cached: **{aio_version}**"
+        return result, seed, new_loaded, gr.update(value=status)
+    except Exception:
         print("❌ Infer failed:\n", traceback.format_exc())
         raise
     finally:
@@ -804,15 +806,27 @@ def infer(
 
 
 @spaces.GPU
-def infer_example(input_image, prompt, lora_adapter):
+def infer_example(input_image, prompt, lora_adapter, loaded_version_state):
     if input_image is None:
-        return None, 0
+        return None, 0, loaded_version_state
     input_pil = input_image.convert("RGB")
     guidance_scale = 1.0
     steps = 4
-    # Examples use current loaded AIO version, no swapping.
-    result, seed = infer(CURRENT_AIO_VERSION, input_pil, None, None, prompt, lora_adapter, 0, True, guidance_scale, steps)
-    return result, seed
+    # Examples: no switching
+    result, seed, new_loaded, _ = infer(
+        loaded_version_state,
+        loaded_version_state,
+        input_pil,
+        None,
+        None,
+        prompt,
+        lora_adapter,
+        0,
+        True,
+        guidance_scale,
+        steps,
+    )
+    return result, seed, new_loaded
 
 
 # ============================================================
@@ -828,6 +842,8 @@ css = """
 """
 
 with gr.Blocks() as demo:
+    loaded_version_state = gr.State(DEFAULT_AIO_VERSION)
+
     with gr.Column(elem_id="col-container"):
         gr.Markdown("# **Qwen-Image-Edit-2511-LoRAs-Fast**", elem_id="main-title")
         gr.Markdown(
@@ -846,22 +862,7 @@ with gr.Blocks() as demo:
             refresh_versions = gr.Button("Refresh", variant="secondary")
 
         aio_status = gr.Markdown(
-            f"Found {len(AVAILABLE_AIO_VERSIONS)} version(s): {', '.join(AVAILABLE_AIO_VERSIONS)}"
-        )
-
-        # When user changes version: CPU-cache it (fast if already cached)
-        # Also keep Run enabled (interactive=True)
-        run_button_placeholder = gr.Button("Edit Image", variant="primary", visible=False)
-        aio_version.change(
-            fn=ensure_aio_cached_ui,
-            inputs=[aio_version],
-            outputs=[aio_status, run_button_placeholder],
-        )
-
-        refresh_versions.click(
-            fn=refresh_aio_versions_ui,
-            inputs=[aio_version],
-            outputs=[aio_version, aio_status],
+            f"✅ Loaded: **{DEFAULT_AIO_VERSION}** | Found {len(AVAILABLE_AIO_VERSIONS)} version(s): {', '.join(AVAILABLE_AIO_VERSIONS)}"
         )
 
         with gr.Row(equal_height=True):
@@ -909,6 +910,19 @@ with gr.Blocks() as demo:
             outputs=[prompt, input_image_2],
         )
 
+        # Dropdown change: CPU cache (idempotent + locked)
+        aio_version.change(
+            fn=ensure_aio_cached_ui,
+            inputs=[aio_version],
+            outputs=[aio_status],
+        )
+
+        refresh_versions.click(
+            fn=refresh_aio_versions_ui,
+            inputs=[aio_version],
+            outputs=[aio_version, aio_status],
+        )
+
         gr.Examples(
             examples=[
                 ["examples/1.jpg", "Transform into anime.", "Photo-to-Anime"],
@@ -937,24 +951,25 @@ with gr.Blocks() as demo:
                 ["examples/4.jpg", "Switch the camera to a wide-angle lens.", "Multiple-Angles"],
                 ["examples/11.jpg", "Upscale this picture to 4K resolution.", "Upscale2K"],
             ],
-            inputs=[input_image_1, prompt, lora_adapter],
-            outputs=[output_image, seed],
+            inputs=[input_image_1, prompt, lora_adapter, loaded_version_state],
+            outputs=[output_image, seed, loaded_version_state],
             fn=infer_example,
             cache_examples=False,
             label="Examples",
         )
 
-    # Run pipeline:
-    #   1) CPU cache selected version (fast if already cached)
-    #   2) GPU infer (will switch using local_files_only=True if needed)
+    # Run:
+    #   1) CPU cache selected version (idempotent/locked)
+    #   2) GPU infer (switch local-only if needed)
     run_button.click(
         fn=ensure_aio_cached_ui,
         inputs=[aio_version],
-        outputs=[aio_status, run_button],
+        outputs=[aio_status],
     ).then(
         fn=infer,
         inputs=[
             aio_version,
+            loaded_version_state,
             input_image_1,
             input_image_2,
             input_images_extra,
@@ -965,7 +980,7 @@ with gr.Blocks() as demo:
             guidance_scale,
             steps,
         ],
-        outputs=[output_image, seed],
+        outputs=[output_image, seed, loaded_version_state, aio_status],
     )
 
 if __name__ == "__main__":
