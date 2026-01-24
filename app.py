@@ -1,15 +1,17 @@
 import os
-import gc
 import re
+import gc
+import threading
+import random
+from typing import Iterable, Optional
+
 import gradio as gr
 import numpy as np
 import spaces
 import torch
-import random
 from PIL import Image
-from typing import Iterable, Optional
 
-from huggingface_hub import hf_hub_download, HfApi
+from huggingface_hub import HfApi, hf_hub_download
 from safetensors.torch import load_file as safetensors_load_file
 
 from gradio.themes import Soft
@@ -110,7 +112,7 @@ if torch.cuda.is_available():
 print("Using device:", device)
 
 # ============================================================
-# Pipeline
+# Pipeline + AIO versioning
 # ============================================================
 
 from diffusers import FlowMatchEulerDiscreteScheduler  # noqa: F401
@@ -120,125 +122,98 @@ from qwenimage.qwen_fa3_processor import QwenDoubleStreamAttnProcessorFA3
 
 dtype = torch.bfloat16
 
-# ------------------------------------------------------------
-# AIO versioning
-# ------------------------------------------------------------
 AIO_REPO_ID = "Pr0f3ssi0n4ln00b/Phr00t-Qwen-Rapid-AIO"
 DEFAULT_AIO_VERSION = "v19"
-_VERSION_RE = re.compile(r"^v\d+$")
+_AIO_VERSION_RE = re.compile(r"^(v\d+)/transformer/")
 
-def discover_aio_versions(repo_id: str) -> list[str]:
+AIO_SWITCH_LOCK = threading.Lock()
+CURRENT_AIO_VERSION = DEFAULT_AIO_VERSION
+
+
+def _discover_aio_versions(repo_id: str) -> list[str]:
     """
-    Discovers versions that follow vXX/transformer/ in the HF repo.
-    Returns sorted list like: ['v19', 'v21', ...]
+    Lists versions by scanning repo files for paths like:
+      v19/transformer/...
+      v21/transformer/...
+    Returns sorted: v1, v2, v10, ...
     """
-    api = HfApi()
     try:
-        files = api.list_repo_files(repo_id=repo_id, repo_type="model")
+        api = HfApi()
+        files = api.list_repo_files(repo_id=repo_id)
+        versions = set()
+        for f in files:
+            m = _AIO_VERSION_RE.match(f)
+            if m:
+                versions.add(m.group(1))
+        if not versions:
+            return [DEFAULT_AIO_VERSION]
+        # numeric sort on the digits after 'v'
+        out = sorted(list(versions), key=lambda s: int(s[1:]) if s[1:].isdigit() else 10**9)
+        return out
     except Exception as e:
-        print(f"⚠️ Could not list repo files for {repo_id}: {e}")
+        print(f"⚠️ Could not discover AIO versions from repo: {e}")
         return [DEFAULT_AIO_VERSION]
 
-    versions = set()
-    for p in files:
-        if "/transformer/" not in p:
-            continue
-        head = p.split("/transformer/", 1)[0]  # "v19"
-        if _VERSION_RE.fullmatch(head):
-            versions.add(head)
 
-    if not versions:
-        versions = {DEFAULT_AIO_VERSION}
+AIO_VERSIONS = _discover_aio_versions(AIO_REPO_ID)
+if DEFAULT_AIO_VERSION not in AIO_VERSIONS and AIO_VERSIONS:
+    CURRENT_AIO_VERSION = AIO_VERSIONS[0]
+else:
+    CURRENT_AIO_VERSION = DEFAULT_AIO_VERSION
 
-    return sorted(versions, key=lambda x: int(x[1:]))
 
-AVAILABLE_AIO_VERSIONS = discover_aio_versions(AIO_REPO_ID)
-
-# Track currently loaded transformer version
-CURRENT_AIO_VERSION: Optional[str] = None
-
-def _free_cuda():
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-@spaces.GPU
-def switch_aio_version(version: str):
+def _load_aio_transformer(version: str) -> QwenImageTransformer2DModel:
     """
-    Loads transformer weights from {version}/transformer/ into the already-created pipeline.
+    IMPORTANT: we do NOT pass device_map="cuda" here.
+    Loading with device_map can trigger diffusers' CUDA caching-allocator warmup path,
+    which is where your NVML/PyTorch allocator assert is happening on MIG/ZeroGPU.
     """
-    global CURRENT_AIO_VERSION, pipe
-
-    if version is None or str(version).strip() == "":
-        version = DEFAULT_AIO_VERSION
-
-    if CURRENT_AIO_VERSION == version:
-        return gr.update(value=f"✅ Already using {version}")
-
-    _free_cuda()
-
     subfolder = f"{version}/transformer"
-    print(f"🔁 Switching AIO transformer to: {AIO_REPO_ID} / {subfolder}")
-
-    old_transformer = getattr(pipe, "transformer", None)
-
-    new_transformer = QwenImageTransformer2DModel.from_pretrained(
+    print(f"📦 Loading AIO transformer: {AIO_REPO_ID} / {subfolder} (CPU -> then move to {device})")
+    t = QwenImageTransformer2DModel.from_pretrained(
         AIO_REPO_ID,
         subfolder=subfolder,
         torch_dtype=dtype,
-        device_map="cuda",
     )
-    pipe.transformer = new_transformer
+    return t
 
-    # Re-apply FA3 Optimization
+
+def _apply_fa3_if_possible():
     try:
         pipe.transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
         print("Flash Attention 3 Processor set successfully.")
     except Exception as e:
         print(f"Warning: Could not set FA3 processor: {e}")
 
-    # Best-effort free old transformer reference
-    try:
-        del old_transformer
-    except Exception:
-        pass
 
-    _free_cuda()
+def _hard_cuda_cleanup():
+    gc.collect()
+    if torch.cuda.is_available():
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+        torch.cuda.empty_cache()
+        try:
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
 
-    CURRENT_AIO_VERSION = version
-    return gr.update(value=f"✅ Loaded {version} ({subfolder}/)")
 
-def refresh_aio_versions():
-    global AVAILABLE_AIO_VERSIONS
-    AVAILABLE_AIO_VERSIONS = discover_aio_versions(AIO_REPO_ID)
-    new_default = DEFAULT_AIO_VERSION if DEFAULT_AIO_VERSION in AVAILABLE_AIO_VERSIONS else AVAILABLE_AIO_VERSIONS[0]
-    return (
-        gr.update(choices=AVAILABLE_AIO_VERSIONS, value=new_default),
-        gr.update(value=f"🔄 Found: {', '.join(AVAILABLE_AIO_VERSIONS)}")
-    )
-
-# ------------------------------------------------------------
-# Create pipeline (loads DEFAULT_AIO_VERSION only)
-# ------------------------------------------------------------
+# Build pipeline once. We only swap pipe.transformer at runtime.
 pipe = QwenImageEditPlusPipeline.from_pretrained(
     "Qwen/Qwen-Image-Edit-2511",
-    transformer=QwenImageTransformer2DModel.from_pretrained(
-        AIO_REPO_ID,
-        subfolder=f"{DEFAULT_AIO_VERSION}/transformer",
-        torch_dtype=dtype,
-        device_map="cuda",
-    ),
+    transformer=_load_aio_transformer(CURRENT_AIO_VERSION),
     torch_dtype=dtype,
 ).to(device)
 
-CURRENT_AIO_VERSION = DEFAULT_AIO_VERSION
-
-# Apply FA3 Optimization
+# move transformer to device (pipeline .to() might not fully move nested module in some custom pipelines)
 try:
-    pipe.transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
-    print("Flash Attention 3 Processor set successfully.")
-except Exception as e:
-    print(f"Warning: Could not set FA3 processor: {e}")
+    pipe.transformer.to(device)
+except Exception:
+    pass
+
+_apply_fa3_if_possible()
 
 MAX_SEED = np.iinfo(np.int32).max
 
@@ -304,7 +279,7 @@ ADAPTER_SPECS = {
         "weights": "bfs_head_v5_2511_original.safetensors",
         "adapter_name": "BFS-Best-Faceswap",
         "strength": 1.0,
-        "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
+        "needs_alpha_fix": True,
     },
     "Multiple-Angles": {
         "type": "single",
@@ -388,8 +363,10 @@ LOADED_ADAPTERS = set()
 # Helpers: resolution
 # ============================================================
 
+
 def _round8(x: int) -> int:
     return max(8, (int(x) // 8) * 8)
+
 
 def compute_dimensions(image: Image.Image, long_edge: int) -> tuple[int, int]:
     w, h = image.size
@@ -401,29 +378,32 @@ def compute_dimensions(image: Image.Image, long_edge: int) -> tuple[int, int]:
         new_w = int(round(long_edge * (w / h)))
     return _round8(new_w), _round8(new_h)
 
+
 def get_target_long_edge_for_lora(lora_adapter: str) -> int:
     spec = ADAPTER_SPECS.get(lora_adapter, {})
     return int(spec.get("target_long_edge", 1024))
+
 
 # ============================================================
 # Helpers: multi-input routing + gallery normalization
 # ============================================================
 
+
 def lora_requires_two_images(lora_adapter: str) -> bool:
     return bool(ADAPTER_SPECS.get(lora_adapter, {}).get("requires_two_images", False))
+
 
 def image2_label_for_lora(lora_adapter: str) -> str:
     return str(ADAPTER_SPECS.get(lora_adapter, {}).get("image2_label", "Upload Reference (Image 2)"))
 
+
 def _to_pil_rgb(x) -> Optional[Image.Image]:
     """
     Accepts PIL / numpy / (image, caption) tuples from gr.Gallery and returns PIL RGB.
-    Gradio Gallery commonly yields tuples like (image, caption).
     """
     if x is None:
         return None
 
-    # Gallery often returns (image, caption)
     if isinstance(x, tuple) and len(x) >= 1:
         x = x[0]
         if x is None:
@@ -435,24 +415,17 @@ def _to_pil_rgb(x) -> Optional[Image.Image]:
     if isinstance(x, np.ndarray):
         return Image.fromarray(x).convert("RGB")
 
-    # Best-effort fallback
     try:
         return Image.fromarray(np.array(x)).convert("RGB")
     except Exception:
         return None
+
 
 def build_labeled_images(
     img1: Image.Image,
     img2: Optional[Image.Image],
     extra_imgs: Optional[list[Image.Image]],
 ) -> dict[str, Image.Image]:
-    """
-    Creates labels image_1, image_2, image_3... based on what is actually uploaded:
-      - img1 is always image_1
-      - img2 becomes image_2 only if present
-      - extras start immediately after the last present base box
-    The pipeline receives images in this exact order.
-    """
     labeled: dict[str, Image.Image] = {}
     idx = 1
 
@@ -472,22 +445,14 @@ def build_labeled_images(
 
     return labeled
 
+
 # ============================================================
 # Helpers: BFS alpha key fix
 # ============================================================
 
+
 def _inject_missing_alpha_keys(state_dict: dict) -> dict:
-    """
-    Diffusers' Qwen LoRA converter expects '<module>.alpha' keys.
-    BFS safetensors omits them. We inject alpha = rank (neutral scaling).
-
-    IMPORTANT: diffusers may strip 'diffusion_model.' before lookup, so we
-    inject BOTH:
-      - diffusion_model.xxx.alpha
-      - xxx.alpha
-    """
     bases = {}
-
     for k, v in state_dict.items():
         if not isinstance(v, torch.Tensor):
             continue
@@ -511,11 +476,8 @@ def _inject_missing_alpha_keys(state_dict: dict) -> dict:
 
     return state_dict
 
+
 def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: str, needs_alpha_fix: bool = False):
-    """
-    Normal path: pipe.load_lora_weights(repo, weight_name=..., adapter_name=...)
-    BFS fallback: download safetensors, inject missing alpha keys, then load from dict.
-    """
     try:
         pipe.load_lora_weights(repo, weight_name=weight_name, adapter_name=adapter_name)
         return
@@ -531,9 +493,11 @@ def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: 
         pipe.load_lora_weights(sd, adapter_name=adapter_name)
         return
 
+
 # ============================================================
 # LoRA loader: single/package + strengths
 # ============================================================
+
 
 def _ensure_loaded_and_get_active_adapters(selected_lora: str):
     spec = ADAPTER_SPECS.get(selected_lora)
@@ -600,12 +564,97 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
 
     return adapter_names, adapter_weights
 
+
+# ============================================================
+# AIO version switching (robust for MIG/ZeroGPU)
+# ============================================================
+
+
+def _unload_all_loras():
+    # When swapping transformer versions, previously loaded LoRAs are no longer safe to keep around.
+    global LOADED_ADAPTERS
+    try:
+        pipe.set_adapters([], adapter_weights=[])
+    except Exception:
+        pass
+    try:
+        pipe.unload_lora_weights()
+    except Exception:
+        pass
+    LOADED_ADAPTERS.clear()
+
+
+def switch_aio_version(target_version: str):
+    """
+    Swap only the transformer module inside the pipeline.
+
+    Key safeguards vs your crash:
+      - detach & move old transformer off GPU before loading a new one
+      - load new transformer without device_map (CPU), then move to GPU
+      - clear LoRAs because module graph changes across transformers
+    """
+    global CURRENT_AIO_VERSION
+
+    if not target_version:
+        return
+    if target_version == CURRENT_AIO_VERSION:
+        return
+
+    with AIO_SWITCH_LOCK:
+        if target_version == CURRENT_AIO_VERSION:
+            return
+
+        print(f"🔁 Switching AIO transformer to: {AIO_REPO_ID} / {target_version}/transformer")
+
+        # Make sure no adapters are active and free adapter memory references
+        _unload_all_loras()
+
+        # Detach old transformer as aggressively as possible
+        old_t = getattr(pipe, "transformer", None)
+        try:
+            # Register a tiny placeholder so the pipeline drops references to the huge module
+            pipe.register_modules(transformer=torch.nn.Identity())
+        except Exception:
+            # Fallback: direct attribute overwrite
+            pipe.transformer = torch.nn.Identity()
+
+        if old_t is not None:
+            try:
+                old_t.to("cpu")
+            except Exception:
+                pass
+            del old_t
+
+        _hard_cuda_cleanup()
+
+        # Load on CPU (no device_map) then move to GPU
+        new_t = _load_aio_transformer(target_version)
+        try:
+            new_t.to(device)
+        except Exception as e:
+            # Ensure we don't leave partially loaded modules around
+            del new_t
+            _hard_cuda_cleanup()
+            raise gr.Error(f"Failed to move transformer {target_version} to {device}: {e}")
+
+        # Swap in
+        try:
+            pipe.register_modules(transformer=new_t)
+        except Exception:
+            pipe.transformer = new_t
+
+        _apply_fa3_if_possible()
+
+        CURRENT_AIO_VERSION = target_version
+        _hard_cuda_cleanup()
+
+
 # ============================================================
 # UI handlers
 # ============================================================
 
+
 def on_lora_change_ui(selected_lora, current_prompt):
-    # Preset prompt (fill only if empty)
     if selected_lora != NONE_LORA:
         preset = LORA_PRESET_PROMPTS.get(selected_lora, "")
         if preset and (current_prompt is None or str(current_prompt).strip() == ""):
@@ -615,7 +664,6 @@ def on_lora_change_ui(selected_lora, current_prompt):
     else:
         prompt_update = gr.update(value=current_prompt)
 
-    # Image2 visibility/label
     if lora_requires_two_images(selected_lora):
         img2_update = gr.update(visible=True, label=image2_label_for_lora(selected_lora))
     else:
@@ -623,34 +671,45 @@ def on_lora_change_ui(selected_lora, current_prompt):
 
     return prompt_update, img2_update
 
+
+def refresh_aio_versions_ui(current_value: str):
+    global AIO_VERSIONS
+    AIO_VERSIONS = _discover_aio_versions(AIO_REPO_ID)
+    if current_value in AIO_VERSIONS:
+        new_value = current_value
+    else:
+        new_value = DEFAULT_AIO_VERSION if DEFAULT_AIO_VERSION in AIO_VERSIONS else (AIO_VERSIONS[0] if AIO_VERSIONS else DEFAULT_AIO_VERSION)
+
+    return gr.update(choices=AIO_VERSIONS, value=new_value), f"Found {len(AIO_VERSIONS)} version(s): {', '.join(AIO_VERSIONS)}"
+
+
 # ============================================================
 # Inference
 # ============================================================
 
+
 @spaces.GPU
 def infer(
+    aio_version,
     input_image_1,
     input_image_2,
-    input_images_extra,  # gallery multi-image box
+    input_images_extra,
     prompt,
     lora_adapter,
-    aio_version,         # NEW: selected AIO version
     seed,
     randomize_seed,
     guidance_scale,
     steps,
     progress=gr.Progress(track_tqdm=True),
 ):
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    # Ensure the requested transformer version is loaded
-    if aio_version and aio_version != CURRENT_AIO_VERSION:
-        switch_aio_version(aio_version)
+    _hard_cuda_cleanup()
 
     if input_image_1 is None:
         raise gr.Error("Please upload Image 1.")
+
+    # Ensure selected AIO version is loaded
+    if aio_version and aio_version != CURRENT_AIO_VERSION:
+        switch_aio_version(aio_version)
 
     # Handle "None"
     if lora_adapter == NONE_LORA:
@@ -675,7 +734,6 @@ def infer(
     img1 = input_image_1.convert("RGB")
     img2 = input_image_2.convert("RGB") if input_image_2 is not None else None
 
-    # Normalize extra images (Gallery) to PIL RGB (handles tuples from Gallery)
     extra_imgs: list[Image.Image] = []
     if input_images_extra:
         for item in input_images_extra:
@@ -683,19 +741,15 @@ def infer(
             if pil is not None:
                 extra_imgs.append(pil)
 
-    # Enforce existing 2-image LoRA behavior (image_1 + image_2 required)
     if lora_requires_two_images(lora_adapter) and img2 is None:
         raise gr.Error("This LoRA needs two images. Please upload Image 2 as well.")
 
-    # Label images as image_1, image_2, image_3... where extras start after whatever exists in the base boxes
     labeled = build_labeled_images(img1, img2, extra_imgs)
 
-    # Pass to pipeline in labeled order. Keep single-image call when only one is present.
     pipe_images = list(labeled.values())
     if len(pipe_images) == 1:
         pipe_images = pipe_images[0]
 
-    # Resolution derived from Image 1 (base/body/target)
     target_long_edge = get_target_long_edge_for_lora(lora_adapter)
     width, height = compute_dimensions(img1, target_long_edge)
 
@@ -712,9 +766,8 @@ def infer(
         ).images[0]
         return result, seed
     finally:
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        _hard_cuda_cleanup()
+
 
 @spaces.GPU
 def infer_example(input_image, prompt, lora_adapter):
@@ -723,20 +776,10 @@ def infer_example(input_image, prompt, lora_adapter):
     input_pil = input_image.convert("RGB")
     guidance_scale = 1.0
     steps = 4
-    # Examples don't supply Image 2 or extra images; and example list doesn't include AnyPose/BFS.
-    result, seed = infer(
-        input_pil,
-        None,
-        None,
-        prompt,
-        lora_adapter,
-        CURRENT_AIO_VERSION or DEFAULT_AIO_VERSION,  # NEW: keep whatever is loaded
-        0,
-        True,
-        guidance_scale,
-        steps,
-    )
+    # Examples always run on current loaded AIO version
+    result, seed = infer(CURRENT_AIO_VERSION, input_pil, None, None, prompt, lora_adapter, 0, True, guidance_scale, steps)
     return result, seed
+
 
 # ============================================================
 # UI
@@ -757,6 +800,21 @@ with gr.Blocks() as demo:
             "Perform diverse image edits using specialized "
             "[LoRA](https://huggingface.co/models?other=base_model:adapter:Qwen/Qwen-Image-Edit-2511) adapters for the "
             "[Qwen-Image-Edit](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) model."
+        )
+
+        with gr.Row():
+            aio_version = gr.Dropdown(
+                label="Phr00t Rapid AIO Version",
+                choices=AIO_VERSIONS,
+                value=CURRENT_AIO_VERSION if CURRENT_AIO_VERSION in AIO_VERSIONS else (AIO_VERSIONS[0] if AIO_VERSIONS else DEFAULT_AIO_VERSION),
+            )
+            refresh_versions = gr.Button("Refresh", variant="secondary")
+        aio_status = gr.Markdown(f"Found {len(AIO_VERSIONS)} version(s): {', '.join(AIO_VERSIONS)}")
+
+        refresh_versions.click(
+            fn=refresh_aio_versions_ui,
+            inputs=[aio_version],
+            outputs=[aio_version, aio_status],
         )
 
         with gr.Row(equal_height=True):
@@ -784,22 +842,6 @@ with gr.Blocks() as demo:
             with gr.Column():
                 output_image = gr.Image(label="Output Image", interactive=False, format="png", height=353)
 
-                # NEW: AIO version selector + refresh
-                with gr.Row():
-                    aio_version = gr.Dropdown(
-                        label="Phr00t Rapid AIO Version",
-                        choices=AVAILABLE_AIO_VERSIONS,
-                        value=DEFAULT_AIO_VERSION if DEFAULT_AIO_VERSION in AVAILABLE_AIO_VERSIONS else AVAILABLE_AIO_VERSIONS[0],
-                        interactive=True,
-                    )
-                    refresh_versions_btn = gr.Button("↻", scale=0)
-
-                aio_status = gr.Textbox(
-                    label="Model Status",
-                    value=f"Using {CURRENT_AIO_VERSION}",
-                    interactive=False,
-                )
-
                 with gr.Row():
                     lora_choices = [NONE_LORA] + list(ADAPTER_SPECS.keys())
                     lora_adapter = gr.Dropdown(
@@ -814,25 +856,10 @@ with gr.Blocks() as demo:
                     guidance_scale = gr.Slider(label="Guidance Scale", minimum=1.0, maximum=10.0, step=0.1, value=1.0)
                     steps = gr.Slider(label="Inference Steps", minimum=1, maximum=50, step=1, value=4)
 
-        # On LoRA selection: preset prompt + toggle Image 2
         lora_adapter.change(
             fn=on_lora_change_ui,
             inputs=[lora_adapter, prompt],
             outputs=[prompt, input_image_2],
-        )
-
-        # On AIO version change: swap transformer
-        aio_version.change(
-            fn=switch_aio_version,
-            inputs=[aio_version],
-            outputs=[aio_status],
-        )
-
-        # Refresh available versions
-        refresh_versions_btn.click(
-            fn=refresh_aio_versions,
-            inputs=[],
-            outputs=[aio_version, aio_status],
         )
 
         gr.Examples(
@@ -873,12 +900,12 @@ with gr.Blocks() as demo:
     run_button.click(
         fn=infer,
         inputs=[
+            aio_version,
             input_image_1,
             input_image_2,
             input_images_extra,
             prompt,
             lora_adapter,
-            aio_version,      # NEW
             seed,
             randomize_seed,
             guidance_scale,
