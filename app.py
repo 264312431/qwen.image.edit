@@ -201,11 +201,11 @@ MAX_SEED = np.iinfo(np.int32).max
 NONE_LORA = "None"
 
 ADAPTER_SPECS = {
-    "Photo-to-Anime": {
+    "Consistance": {
         "type": "single",
-        "repo": "autoweeb/Qwen-Image-Edit-2509-Photo-to-Anime",
-        "weights": "Qwen-Image-Edit-2509-Photo-to-Anime_000001000.safetensors",
-        "adapter_name": "anime",
+        "repo": "Pr0f3ssi0n4ln00b/QIE_2511_Consistency_Lora",
+        "weights": "qe2511_consis_alpha_patched.safetensors",
+        "adapter_name": "Consistency",
         "strength": 1.0,
     },
     "Semirealistic-photo-detailer": {
@@ -753,7 +753,7 @@ with gr.Blocks() as demo:
                         value=NONE_LORA,
                     )
 
-                with gr.Accordion("Advanced Settings", open=False, visible=False):
+                with gr.Accordion("Advanced Settings", open=False, visible=True):
                     seed = gr.Slider(label="Seed", minimum=0, maximum=MAX_SEED, step=1, value=0)
                     randomize_seed = gr.Checkbox(label="Randomize Seed", value=True)
                     guidance_scale = gr.Slider(label="Guidance Scale", minimum=1.0, maximum=10.0, step=0.1, value=1.0)
