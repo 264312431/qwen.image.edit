@@ -267,7 +267,7 @@ ADAPTER_SPECS = {
         "adapter_name": "BFS-Best-Faceswap-merge",
         "strength": 1.0,
         "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
-    }
+    },
     "Multiple-Angles": {
         "type": "single",
         "repo": "dx8152/Qwen-Edit-2509-Multiple-angles",
