@@ -269,8 +269,8 @@ ADAPTER_SPECS = {
         "type": "single",
         "requires_two_images": True,
         "image2_label": "Upload Head/Face Donor (Image 2)",
-        "repo": "Pr0f3ssi0n4ln00b/BFS-BestFaceSwap",
-        "weights": "bfs_head_v5_2511_merged_version_rank_32_fp32_cleaned.safetensors",
+        "repo": "Alissonerdx/BFS-Best-Face-Swap",
+        "weights": "bfs_head_v5_2511_merged_version_rank_32_fp32.safetensors",
         "adapter_name": "BFS-Best-Faceswap-merge",
         "strength": 1.0,
         "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
