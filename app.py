@@ -258,6 +258,16 @@ ADAPTER_SPECS = {
         "strength": 1.0,
         "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
     },
+    "BFS-Best-FaceSwap-merge": {
+        "type": "single",
+        "requires_two_images": True,
+        "image2_label": "Upload Head/Face Donor (Image 2)",
+        "repo": "Alissonerdx/BFS-Best-Face-Swap",
+        "weights": "bfs_head_v5_2511_merged_version_rank_32_fp32.safetensors",
+        "adapter_name": "BFS-Best-Faceswap-merge",
+        "strength": 1.0,
+        "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
+    }
     "Multiple-Angles": {
         "type": "single",
         "repo": "dx8152/Qwen-Edit-2509-Multiple-angles",
