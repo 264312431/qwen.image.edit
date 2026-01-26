@@ -272,7 +272,7 @@ ADAPTER_SPECS = {
         "repo": "Alissonerdx/BFS-Best-Face-Swap",
         "weights": "bfs_head_v5_2511_merged_version_rank_32_fp32.safetensors",
         "adapter_name": "BFS-Best-Faceswap-merge",
-        "strength": 1.0,
+        "strength": 1.1,
         "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
     },
     "Multiple-Angles": {
