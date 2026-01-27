@@ -861,7 +861,7 @@ with gr.Blocks() as demo:
                 prompt = gr.Text(
                     label="Edit Prompt",
                     show_label=True,
-                    placeholder="e.g., transform into anime..",
+                    placeholder="e.g., transform into photo..",
                 )
 
                 run_button = gr.Button("Edit Image", variant="primary")
@@ -892,7 +892,6 @@ with gr.Blocks() as demo:
 
         gr.Examples(
             examples=[
-                ["examples/1.jpg", "Transform into anime.", "Photo-to-Anime"],
                 ["examples/5.jpg", "Remove shadows and relight the image using soft lighting.", "Light-Restoration"],
                 ["examples/4.jpg", "Use a subtle golden-hour filter with smooth light diffusion.", "Relight"],
                 ["examples/2.jpeg", "Rotate the camera 45 degrees to the left.", "Multiple-Angles"],
