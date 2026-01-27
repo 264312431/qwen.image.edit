@@ -795,6 +795,11 @@ def infer(
     width, height = compute_dimensions(img1, target_long_edge)
 
     try:
+        print(
+             "[DEBUG][infer] submitting request | "
+             f"lora_adapter={lora_adapter!r} seed={seed} prompt={prompt!r}"
+        )
+        
         result = pipe(
             image=pipe_images,
             prompt=prompt,
