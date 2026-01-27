@@ -275,6 +275,13 @@ ADAPTER_SPECS = {
         "strength": 1.1,
         "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
     },
+    "F2P": {
+        "type": "single",
+        "repo": "DiffSynth-Studio/Qwen-Image-Edit-F2P",
+        "weights": "edit_0928_lora_step40000.safetensors",
+        "adapter_name": "F2P",
+        "strength": 1.0,
+    },
     "Multiple-Angles": {
         "type": "single",
         "repo": "dx8152/Qwen-Edit-2509-Multiple-angles",
