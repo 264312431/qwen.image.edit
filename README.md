@@ -1,5 +1,5 @@
 ---
-title: Qwen Image Edit 2511 LoRAs Fast
+title: QIE-2511 Rapid-AIO LoRAs Fast
 emoji: ⚡
 colorFrom: red
 colorTo: yellow
