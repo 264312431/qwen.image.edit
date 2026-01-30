@@ -44,7 +44,7 @@ EXAMPLE_DOC_STRING = """
     Examples:
         ```py
         >>> import torch
-        >>> from PIL import Image
+        >>> from PIL import Image, ImageOps
         >>> from diffusers import QwenImageEditPlusPipeline
         >>> from diffusers.utils import load_image
 
@@ -65,6 +65,23 @@ EXAMPLE_DOC_STRING = """
 
 CONDITION_IMAGE_SIZE = 384 * 384
 VAE_IMAGE_SIZE = 1024 * 1024
+
+
+def pad_to_aspect(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    """Pad (letterbox) to target aspect ratio without warping, then return padded image."""
+    return ImageOps.pad(
+        img,
+        (int(target_w), int(target_h)),
+        method=Image.Resampling.LANCZOS,
+        color=(0, 0, 0),
+        centering=(0.5, 0.5),
+    )
+
+def choose_condition_area(canvas_area: int, base_area: int = CONDITION_IMAGE_SIZE) -> int:
+    """Choose a conditioning target area derived from canvas area with sensible bounds."""
+    # Scale conditioning area roughly with canvas, anchored at 384^2 when canvas is ~1MP.
+    scaled = int(canvas_area * (base_area / (1024 * 1024)))
+    return int(min(base_area, max(256 * 256, scaled)))
 
 
 # Copied from diffusers.pipelines.qwenimage.pipeline_qwenimage.calculate_shift
@@ -522,6 +539,9 @@ class QwenImageEditPlusPipeline(DiffusionPipeline, QwenImageLoraLoaderMixin):
         true_cfg_scale: float = 4.0,
         height: Optional[int] = None,
         width: Optional[int] = None,
+        condition_area: Optional[int] = None,
+        vae_image_indices: Optional[List[int]] = None,
+        pad_to_canvas: bool = True,
         num_inference_steps: int = 50,
         sigmas: Optional[List[float]] = None,
         guidance_scale: Optional[float] = None,
@@ -627,7 +647,7 @@ class QwenImageEditPlusPipeline(DiffusionPipeline, QwenImageLoraLoaderMixin):
             [`~pipelines.qwenimage.QwenImagePipelineOutput`] if `return_dict` is True, otherwise a `tuple`. When
             returning a tuple, the first element is a list with the generated images.
         """
-        image_size = image[-1].size if isinstance(image, list) else image.size
+        image_size = image[0].size if isinstance(image, list) else image.size
         calculated_width, calculated_height = calculate_dimensions(1024 * 1024, image_size[0] / image_size[1])
         height = height or calculated_height
         width = width or calculated_width
@@ -672,16 +692,37 @@ class QwenImageEditPlusPipeline(DiffusionPipeline, QwenImageLoraLoaderMixin):
             condition_images = []
             vae_image_sizes = []
             vae_images = []
-            for img in image:
-                image_width, image_height = img.size
-                condition_width, condition_height = calculate_dimensions(
-                    CONDITION_IMAGE_SIZE, image_width / image_height
-                )
-                vae_width, vae_height = calculate_dimensions(VAE_IMAGE_SIZE, image_width / image_height)
-                condition_image_sizes.append((condition_width, condition_height))
-                vae_image_sizes.append((vae_width, vae_height))
-                condition_images.append(self.image_processor.resize(img, condition_height, condition_width))
-                vae_images.append(self.image_processor.preprocess(img, vae_height, vae_width).unsqueeze(2))
+
+            # Decide which images participate in the VAE latent stream.
+            # Default: all images. This can be overridden (e.g. extras conditioning-only).
+            if vae_image_indices is None:
+                vae_image_indices = list(range(len(image)))
+            vae_set = set(int(i) for i in vae_image_indices)
+
+            # Conditioning resolution: derived from canvas unless explicitly provided.
+            canvas_area = int(width) * int(height)
+            cond_area = int(condition_area) if condition_area is not None else choose_condition_area(canvas_area)
+            cond_w, cond_h = calculate_dimensions(cond_area, float(width) / float(height))
+
+            for idx, img in enumerate(image):
+                # Always ensure RGB PIL
+                if isinstance(img, Image.Image):
+                    pil = img.convert("RGB")
+                else:
+                    pil = img
+
+                if pad_to_canvas and isinstance(pil, Image.Image):
+                    pil = pad_to_aspect(pil, int(width), int(height))
+
+                # Conditioning (VL) path: always include
+                condition_image_sizes.append((cond_w, cond_h))
+                condition_images.append(self.image_processor.resize(pil, cond_h, cond_w))
+
+                # VAE latent path: include only selected indices
+                if idx in vae_set:
+                    # IMPORTANT: VAE preprocessing uses the *canvas* size to avoid drift/zoom.
+                    vae_image_sizes.append((int(width), int(height)))
+                    vae_images.append(self.image_processor.preprocess(pil, int(height), int(width)).unsqueeze(2))
 
         has_neg_prompt = negative_prompt is not None or (
             negative_prompt_embeds is not None and negative_prompt_embeds_mask is not None
