@@ -1,5 +1,5 @@
 ---
-title: QIE-2511 Rapid-AIO LoRAs Fast
+title: QIE-2511 Rapid-AIO LoRAs Fast (Experimental)
 emoji: ⚡
 colorFrom: red
 colorTo: yellow
