@@ -1352,18 +1352,18 @@ with gr.Blocks() as demo:
         outputs=[output_image, seed, last_output],
     )
 
-# Output routing buttons
-btn_out_to_img1.click(fn=set_output_as_image1, inputs=[last_output], outputs=[input_image_1])
-btn_out_to_img2.click(fn=set_output_as_image2, inputs=[last_output], outputs=[input_image_2])
-btn_out_to_extra.click(fn=set_output_as_extra, inputs=[last_output, input_images_extra], outputs=[input_images_extra])
-
-# Derived conditioning: append pose/depth map as extra ref (UI shows preview)
-add_derived_btn.click(
-    fn=add_derived_ref,
-    inputs=[input_image_1, input_images_extra, derived_type, derived_use_gpu, derived_max_people],
-    outputs=[input_images_extra, derived_preview],
-)
-
+    # Output routing buttons
+    btn_out_to_img1.click(fn=set_output_as_image1, inputs=[last_output], outputs=[input_image_1])
+    btn_out_to_img2.click(fn=set_output_as_image2, inputs=[last_output], outputs=[input_image_2])
+    btn_out_to_extra.click(fn=set_output_as_extra, inputs=[last_output, input_images_extra], outputs=[input_images_extra])
+    
+    # Derived conditioning: append pose/depth map as extra ref (UI shows preview)
+    add_derived_btn.click(
+        fn=add_derived_ref,
+        inputs=[input_image_1, input_images_extra, derived_type, derived_use_gpu, derived_max_people],
+        outputs=[input_images_extra, derived_preview],
+    )
+    
 if __name__ == "__main__":
     demo.queue(max_size=30).launch(
         css=css,
