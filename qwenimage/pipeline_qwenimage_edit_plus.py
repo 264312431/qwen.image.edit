@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import inspect
 import math
 from typing import Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
 import torch
+from PIL import Image, ImageOps
+
 from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2Tokenizer, Qwen2VLProcessor
 
 from diffusers.image_processor import PipelineImageInput, VaeImageProcessor
