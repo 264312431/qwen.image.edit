@@ -11,6 +11,8 @@ from PIL import Image
 from typing import Iterable, Optional
 
 from transformers import (
+    AutoProcessor,
+    RTDetrForObjectDetection,
     AutoImageProcessor,
     AutoModelForDepthEstimation,
 )
@@ -181,7 +183,7 @@ def _load_pipe_with_version(version: str) -> QwenImageEditPlusPipeline:
 # Forgiving load: try env/default version, fallback to v19 if it fails
 try:
     pipe = _load_pipe_with_version(AIO_VERSION)
-except Exception:
+except Exception as e:
     print("❌ Failed to load requested AIO_VERSION. Falling back to v19.")
     print("---- exception ----")
     print(traceback.format_exc())
@@ -200,132 +202,84 @@ except Exception as e:
 MAX_SEED = np.iinfo(np.int32).max
 
 # ============================================================
-# Derived conditioning (DWPose + Depth)
+# Derived conditioning (Pose + Depth)
+#   - Pose: DWPose via rtmlib (ONNX). Includes face/hands in wholebody.
+#   - Depth: Depth Anything V2 Small (Transformers-compatible)
 # ============================================================
 
+# Depth (Transformers)
 DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
 
-# Lazy caches keyed by device string ("cpu" / "cuda")
-_DWPOSE_CACHE = {}
-_DEPTH_CACHE = {}
+# Pose (rtmlib)
+_DWPOSE_CACHE = {}   # key: "cpu" / "cuda" -> Wholebody instance
+_DEPTH_CACHE = {}    # key: "cpu" / "cuda" -> (processor, model)
 
 
 def _derived_device(use_gpu: bool) -> torch.device:
     return torch.device("cuda" if (use_gpu and torch.cuda.is_available()) else "cpu")
 
 
-def _load_dwpose_model(dev: torch.device):
-    """
-    Try easy-dwpose first (recommended). Fall back to controlnet_aux's DWPose if installed.
+def _to_cv2_bgr(pil: Image.Image):
+    # Avoid importing cv2 at module import time if not installed yet
+    import cv2  # noqa: F401
+    arr = np.array(pil.convert("RGB"))
+    # RGB -> BGR
+    return arr[:, :, ::-1].copy()
 
-    We return a callable 'detector(img, **kwargs)' that yields a PIL pose map if possible.
+
+def _bgr_to_pil_rgb(bgr: np.ndarray) -> Image.Image:
+    rgb = bgr[:, :, ::-1]
+    return Image.fromarray(rgb.astype(np.uint8), mode="RGB")
+
+
+def _load_dwpose_model(use_gpu: bool):
     """
-    key = str(dev)
+    DWPose Wholebody via rtmlib.
+
+    Notes:
+    - This path avoids easy-dwpose (which hard-pins an old huggingface_hub).
+    - Uses ONNXRuntime backend by default.
+    - If user selects GPU, we try device='cuda'. If onnxruntime-gpu is not installed,
+      rtmlib may raise; we catch and fall back to CPU.
+    """
+    key = "cuda" if (use_gpu and torch.cuda.is_available()) else "cpu"
     if key in _DWPOSE_CACHE:
         return _DWPOSE_CACHE[key]
 
-    dev_str = "cuda:0" if dev.type == "cuda" else "cpu"
-
-    # --- Preferred: easy-dwpose ---
     try:
-        from easy_dwpose import DWposeDetector  # type: ignore
-
-        model = DWposeDetector(device=dev_str)
-        _DWPOSE_CACHE[key] = model
-        print(f"✅ Loaded DWPose via easy-dwpose on {dev_str}")
-        return model
-    except Exception as e:
-        print(f"⚠️ easy-dwpose load failed, trying controlnet_aux: {e}")
-
-    # --- Fallback: controlnet_aux ---
-    try:
-        from controlnet_aux import DWposeDetector  # type: ignore
-
-        # Some versions provide from_pretrained, some are plain constructors.
-        if hasattr(DWposeDetector, "from_pretrained"):
-            model = DWposeDetector.from_pretrained("yzd-v/DWPose").to(dev)
-        else:
-            model = DWposeDetector()
-            if hasattr(model, "to"):
-                model = model.to(dev)
-
-        _DWPOSE_CACHE[key] = model
-        print(f"✅ Loaded DWPose via controlnet_aux on {key}")
-        return model
+        from rtmlib import Wholebody
     except Exception as e:
         raise gr.Error(
-            "DWPose is not available. Install 'easy-dwpose' + (onnxruntime or onnxruntime-gpu) "
-            "or install 'controlnet-aux'. Error: "
-            + str(e)
+            "Missing dependency for DWPose: rtmlib. "
+            "Add `rtmlib`, `onnxruntime`, and OpenCV (headless recommended) to requirements.txt.\n"
+            f"Import error: {e}"
         )
 
+    backend = "onnxruntime"
+    dev = "cuda" if key == "cuda" else "cpu"
 
-def make_pose_map_dwpose(
-    img: Image.Image,
-    *,
-    use_gpu: bool,
-    include_face: bool = True,
-    include_hands: bool = True,
-    detect_resolution: int = 512,
-) -> Image.Image:
-    """
-    Return a DWPose pose map (RGB).
-    include_face=True ensures facial pose landmarks are included.
-    """
-    img = img.convert("RGB")
-    dev = _derived_device(use_gpu)
-    dwpose = _load_dwpose_model(dev)
-
-    # Try common call signatures across implementations
-    out = None
-
-    # Signature A (easy-dwpose style)
     try:
-        out = dwpose(
-            img,
-            detect_resolution=int(detect_resolution),
-            output_type="pil",
-            include_face=bool(include_face),
-            include_hands=bool(include_hands),
+        # to_openpose=True => OpenPose-style keypoint layout + drawing (incl face/hands for wholebody)
+        model = Wholebody(
+            to_openpose=True,
+            mode="balanced",   # 'performance'/'lightweight'/'balanced'
+            backend=backend,
+            device=dev,
         )
-    except TypeError:
-        pass
-
-    # Signature B (alt kwarg naming)
-    if out is None:
-        try:
-            out = dwpose(
-                img,
-                detect_resolution=int(detect_resolution),
-                output_type="pil",
-                include_face=bool(include_face),
-                include_hand=bool(include_hands),
+    except Exception as e:
+        if key == "cuda":
+            print(f"⚠️ rtmlib cuda init failed ({e}); falling back to CPU.")
+            model = Wholebody(
+                to_openpose=True,
+                mode="balanced",
+                backend=backend,
+                device="cpu",
             )
-        except TypeError:
-            pass
+        else:
+            raise
 
-    # Signature C (no detect_resolution)
-    if out is None:
-        try:
-            out = dwpose(
-                img,
-                output_type="pil",
-                include_face=bool(include_face),
-                include_hands=bool(include_hands),
-            )
-        except TypeError:
-            pass
-
-    # Signature D (bare minimum)
-    if out is None:
-        out = dwpose(img)
-
-    if isinstance(out, Image.Image):
-        pose_img = out.convert("RGB")
-    else:
-        pose_img = Image.fromarray(np.array(out)).convert("RGB")
-
-    return pose_img.resize(img.size, resample=Image.BILINEAR)
+    _DWPOSE_CACHE[key] = model
+    return model
 
 
 def _load_depth_models(dev: torch.device):
@@ -341,6 +295,61 @@ def _load_depth_models(dev: torch.device):
     return _DEPTH_CACHE[key]
 
 
+def make_dwpose_map(
+    img: Image.Image,
+    *,
+    use_gpu: bool,
+    max_people: int = 4,
+    kp_thresh: float = 0.20,
+) -> Image.Image:
+    """
+    Returns an OpenPose-style pose map (RGB) using rtmlib Wholebody (DWPose 133 kpts).
+    Includes face + hands.
+
+    We draw on a black canvas (like ControlNet pose maps).
+    """
+    img = img.convert("RGB")
+    wb = _load_dwpose_model(use_gpu=bool(use_gpu))
+
+    # rtmlib expects cv2 BGR image
+    bgr = _to_cv2_bgr(img)
+
+    try:
+        keypoints, scores = wb(bgr)
+    except Exception as e:
+        # If anything goes wrong, fail gracefully
+        print("⚠️ DWPose inference failed:", e)
+        return Image.new("RGB", img.size, (0, 0, 0))
+
+    # keypoints: (N, K, 2), scores: (N, K)
+    if keypoints is None or len(keypoints) == 0:
+        return Image.new("RGB", img.size, (0, 0, 0))
+
+    # Limit people
+    try:
+        n = int(max_people)
+        if n > 0 and keypoints.shape[0] > n:
+            keypoints = keypoints[:n]
+            scores = scores[:n]
+    except Exception:
+        pass
+
+    # Draw on black canvas
+    try:
+        from rtmlib import draw_skeleton
+    except Exception as e:
+        raise gr.Error(f"rtmlib draw_skeleton import failed: {e}")
+
+    canvas = np.zeros_like(bgr, dtype=np.uint8)
+    # rtmlib uses kpt_thr threshold
+    canvas = draw_skeleton(canvas, keypoints, scores, kpt_thr=float(kp_thresh))
+    out = _bgr_to_pil_rgb(canvas)
+    # Ensure same size as input
+    if out.size != img.size:
+        out = out.resize(img.size, Image.BILINEAR)
+    return out
+
+
 def make_depth_map(img: Image.Image, *, use_gpu: bool) -> Image.Image:
     """Return a grayscale (RGB) depth map using Depth Anything V2 Small."""
     img = img.convert("RGB")
@@ -353,8 +362,10 @@ def make_depth_map(img: Image.Image, *, use_gpu: bool) -> Image.Image:
     with torch.no_grad():
         out = model(**inputs)
 
-    pred = out.predicted_depth  # (B, H, W)
+    # predicted_depth: (B, H, W)
+    pred = out.predicted_depth
 
+    # Upsample to original image size
     pred = torch.nn.functional.interpolate(
         pred.unsqueeze(1),
         size=(img.height, img.width),
@@ -370,31 +381,6 @@ def make_depth_map(img: Image.Image, *, use_gpu: bool) -> Image.Image:
     depth8 = (arr * 255.0).clip(0, 255).astype(np.uint8)
     depth_img = Image.fromarray(depth8, mode="L").convert("RGB")
     return depth_img
-
-
-def _to_pil_rgb(x) -> Optional[Image.Image]:
-    """
-    Accepts PIL / numpy / (image, caption) tuples from gr.Gallery and returns PIL RGB.
-    Gradio Gallery commonly yields tuples like (image, caption).
-    """
-    if x is None:
-        return None
-
-    if isinstance(x, tuple) and len(x) >= 1:
-        x = x[0]
-        if x is None:
-            return None
-
-    if isinstance(x, Image.Image):
-        return x.convert("RGB")
-
-    if isinstance(x, np.ndarray):
-        return Image.fromarray(x).convert("RGB")
-
-    try:
-        return Image.fromarray(np.array(x)).convert("RGB")
-    except Exception:
-        return None
 
 
 def _append_to_gallery(existing, new_img: Image.Image):
@@ -477,7 +463,7 @@ ADAPTER_SPECS = {
         "weights": "bfs_head_v5_2511_original.safetensors",
         "adapter_name": "BFS-Best-Faceswap",
         "strength": 1.0,
-        "needs_alpha_fix": True,
+        "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
     },
     "BFS-Best-FaceSwap-merge": {
         "type": "single",
@@ -487,7 +473,7 @@ ADAPTER_SPECS = {
         "weights": "bfs_head_v5_2511_merged_version_rank_32_fp32.safetensors",
         "adapter_name": "BFS-Best-Faceswap-merge",
         "strength": 1.1,
-        "needs_alpha_fix": True,
+        "needs_alpha_fix": True,  # <-- fixes KeyError 'img_in.alpha'
     },
     "F2P": {
         "type": "single",
@@ -573,24 +559,32 @@ LORA_PRESET_PROMPTS = {
     "BFS-Best-FaceSwap-merge": "head_swap: start with Picture 1 as the base image, keeping its lighting, environment, and background. remove the head from Picture 1 completely and replace it with the head from Picture 2, strictly preserving the hair, eye color, and nose structure of Picture 2. copy the eye direction, head rotation, and micro-expressions from Picture 1. high quality, sharp details, 4k",
 }
 
+# Track what is currently loaded in memory (adapter_name values)
 LOADED_ADAPTERS = set()
 
 # ============================================================
 # Helpers: resolution
 # ============================================================
 
+# We prefer *area-based* sizing (≈ megapixels) over long-edge sizing.
+# This aligns better with Qwen-Image-Edit's internal assumptions and reduces FOV drift.
+
 def _round_to_multiple(x: int, m: int) -> int:
     return max(m, (int(x) // m) * m)
-
 
 def compute_canvas_dimensions_from_area(
     image: Image.Image,
     target_area: int,
     multiple_of: int,
 ) -> tuple[int, int]:
+    """Compute (width, height) that matches image aspect ratio and approximates target_area.
+
+    The result is floored to be divisible by multiple_of (typically vae_scale_factor*2).
+    """
     w, h = image.size
     aspect = w / h if h else 1.0
 
+    # Use the pipeline's own area->(w,h) helper for consistency.
     from qwenimage.pipeline_qwenimage_edit_plus import calculate_dimensions
 
     width, height = calculate_dimensions(int(target_area), float(aspect))
@@ -598,12 +592,18 @@ def compute_canvas_dimensions_from_area(
     height = _round_to_multiple(int(height), int(multiple_of))
     return width, height
 
-
 def get_target_area_for_lora(
     image: Image.Image,
     lora_adapter: str,
     user_target_megapixels: float,
 ) -> int:
+    """Return target pixel area for the canvas.
+
+    Priority:
+      1) Adapter spec: target_area (pixels) or target_megapixels
+      2) Adapter spec: target_long_edge (legacy) -> converted to area using image aspect
+      3) User slider target megapixels
+    """
     spec = ADAPTER_SPECS.get(lora_adapter, {})
 
     if "target_area" in spec:
@@ -619,6 +619,7 @@ def get_target_area_for_lora(
         except Exception:
             pass
 
+    # Legacy support (e.g. Upscale2K)
     if "target_long_edge" in spec:
         try:
             long_edge = int(spec["target_long_edge"])
@@ -633,6 +634,7 @@ def get_target_area_for_lora(
         except Exception:
             pass
 
+    # User default
     return int(float(user_target_megapixels) * 1024 * 1024)
 
 # ============================================================
@@ -647,11 +649,45 @@ def image2_label_for_lora(lora_adapter: str) -> str:
     return str(ADAPTER_SPECS.get(lora_adapter, {}).get("image2_label", "Upload Reference (Image 2)"))
 
 
+def _to_pil_rgb(x) -> Optional[Image.Image]:
+    """
+    Accepts PIL / numpy / (image, caption) tuples from gr.Gallery and returns PIL RGB.
+    Gradio Gallery commonly yields tuples like (image, caption).
+    """
+    if x is None:
+        return None
+
+    # Gallery often returns (image, caption)
+    if isinstance(x, tuple) and len(x) >= 1:
+        x = x[0]
+        if x is None:
+            return None
+
+    if isinstance(x, Image.Image):
+        return x.convert("RGB")
+
+    if isinstance(x, np.ndarray):
+        return Image.fromarray(x).convert("RGB")
+
+    # Best-effort fallback
+    try:
+        return Image.fromarray(np.array(x)).convert("RGB")
+    except Exception:
+        return None
+
+
 def build_labeled_images(
     img1: Image.Image,
     img2: Optional[Image.Image],
     extra_imgs: Optional[list[Image.Image]],
 ) -> dict[str, Image.Image]:
+    """
+    Creates labels image_1, image_2, image_3... based on what is actually uploaded:
+      - img1 is always image_1
+      - img2 becomes image_2 only if present
+      - extras start immediately after the last present base box
+    The pipeline receives images in this exact order.
+    """
     labeled: dict[str, Image.Image] = {}
     idx = 1
 
@@ -676,6 +712,15 @@ def build_labeled_images(
 # ============================================================
 
 def _inject_missing_alpha_keys(state_dict: dict) -> dict:
+    """
+    Diffusers' Qwen LoRA converter expects '<module>.alpha' keys.
+    BFS safetensors omits them. We inject alpha = rank (neutral scaling).
+
+    IMPORTANT: diffusers may strip 'diffusion_model.' before lookup, so we
+    inject BOTH:
+      - diffusion_model.xxx.alpha
+      - xxx.alpha
+    """
     bases = {}
 
     for k, v in state_dict.items():
@@ -703,6 +748,7 @@ def _inject_missing_alpha_keys(state_dict: dict) -> dict:
 
 
 def _filter_to_diffusers_lora_keys(state_dict: dict) -> tuple[dict, dict]:
+    """Return (filtered_state_dict, stats)."""
     keep_suffixes = (
         ".lora_up.weight",
         ".lora_down.weight",
@@ -790,9 +836,6 @@ def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: 
         pipe.load_lora_weights(sd, adapter_name=adapter_name)
         return
 
-# ============================================================
-# LoRA loader: single/package + strengths
-# ============================================================
 
 def _ensure_loaded_and_get_active_adapters(selected_lora: str):
     spec = ADAPTER_SPECS.get(selected_lora)
@@ -859,11 +902,13 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
 
     return adapter_names, adapter_weights
 
+
 # ============================================================
 # UI handlers
 # ============================================================
 
 def on_lora_change_ui(selected_lora, current_prompt, current_extras_condition_only):
+    # Preset prompt (fill only if empty)
     if selected_lora != NONE_LORA:
         preset = LORA_PRESET_PROMPTS.get(selected_lora, "")
         if preset and (current_prompt is None or str(current_prompt).strip() == ""):
@@ -873,11 +918,13 @@ def on_lora_change_ui(selected_lora, current_prompt, current_extras_condition_on
     else:
         prompt_update = gr.update(value=current_prompt)
 
+    # Image2 visibility/label
     if lora_requires_two_images(selected_lora):
         img2_update = gr.update(visible=True, label=image2_label_for_lora(selected_lora))
     else:
         img2_update = gr.update(visible=False, value=None, label="Upload Reference (Image 2)")
 
+    # Extra references routing default:
     if selected_lora in ("BFS-Best-FaceSwap", "BFS-Best-FaceSwap-merge", "AnyPose"):
         extras_update = gr.update(value=True)
     else:
@@ -917,21 +964,12 @@ def add_derived_ref(img1, existing_extra, derived_type, derived_use_gpu, derived
 
     base = img1.convert("RGB")
 
-    if derived_type == "Pose (DWPose: body+hands+face)":
-        derived = make_pose_map_dwpose(
+    if derived_type == "Pose (DWPose / rtmlib)":
+        derived = make_dwpose_map(
             base,
             use_gpu=bool(derived_use_gpu),
-            include_face=True,
-            include_hands=True,
-            detect_resolution=512,
-        )
-    elif derived_type == "Pose (DWPose: face-only)":
-        derived = make_pose_map_dwpose(
-            base,
-            use_gpu=bool(derived_use_gpu),
-            include_face=True,
-            include_hands=False,
-            detect_resolution=512,
+            max_people=int(derived_max_people),
+            kp_thresh=0.20,
         )
     elif derived_type == "Depth (Depth Anything V2 Small)":
         derived = make_depth_map(base, use_gpu=bool(derived_use_gpu))
@@ -941,6 +979,7 @@ def add_derived_ref(img1, existing_extra, derived_type, derived_use_gpu, derived
     new_gallery = _append_to_gallery(existing_extra, derived)
     return gr.update(value=new_gallery), gr.update(visible=True, value=derived)
 
+
 # ============================================================
 # Inference
 # ============================================================
@@ -949,7 +988,7 @@ def add_derived_ref(img1, existing_extra, derived_type, derived_use_gpu, derived
 def infer(
     input_image_1,
     input_image_2,
-    input_images_extra,
+    input_images_extra,  # gallery multi-image box
     prompt,
     lora_adapter,
     seed,
@@ -968,6 +1007,7 @@ def infer(
     if input_image_1 is None:
         raise gr.Error("Please upload Image 1.")
 
+    # Handle "None"
     if lora_adapter == NONE_LORA:
         try:
             pipe.set_adapters([], adapter_weights=[])
@@ -990,6 +1030,7 @@ def infer(
     img1 = input_image_1.convert("RGB")
     img2 = input_image_2.convert("RGB") if input_image_2 is not None else None
 
+    # Normalize extra images (Gallery) to PIL RGB (handles tuples from Gallery)
     extra_imgs: list[Image.Image] = []
     if input_images_extra:
         for item in input_images_extra:
@@ -997,15 +1038,19 @@ def infer(
             if pil is not None:
                 extra_imgs.append(pil)
 
+    # Enforce existing 2-image LoRA behavior (image_1 + image_2 required)
     if lora_requires_two_images(lora_adapter) and img2 is None:
         raise gr.Error("This LoRA needs two images. Please upload Image 2 as well.")
 
+    # Label images as image_1, image_2, image_3...
     labeled = build_labeled_images(img1, img2, extra_imgs)
 
+    # Pass to pipeline in labeled order. Keep single-image call when only one is present.
     pipe_images = list(labeled.values())
     if len(pipe_images) == 1:
         pipe_images = pipe_images[0]
 
+    # Resolution derived from Image 1 (base/body/target)
     target_area = get_target_area_for_lora(img1, lora_adapter, float(target_megapixels))
     width, height = compute_canvas_dimensions_from_area(
         img1,
@@ -1013,6 +1058,7 @@ def infer(
         multiple_of=int(pipe.vae_scale_factor * 2),
     )
 
+    # Decide which images participate in the VAE latent stream.
     vae_image_indices = None
     if extras_condition_only:
         if isinstance(pipe_images, list) and len(pipe_images) > 2:
@@ -1020,8 +1066,8 @@ def infer(
 
     try:
         print(
-            "[DEBUG][infer] submitting request | "
-            f"lora_adapter={lora_adapter!r} seed={seed} prompt={prompt!r}"
+             "[DEBUG][infer] submitting request | "
+             f"lora_adapter={lora_adapter!r} seed={seed} prompt={prompt!r}"
         )
 
         result = pipe(
@@ -1050,21 +1096,9 @@ def infer_example(input_image, prompt, lora_adapter):
     input_pil = input_image.convert("RGB")
     guidance_scale = 1.0
     steps = 4
-    result, seed, last = infer(
-        input_pil,
-        None,
-        None,
-        prompt,
-        lora_adapter,
-        0,
-        True,
-        guidance_scale,
-        steps,
-        1.0,
-        True,
-        True,
-    )
+    result, seed, last = infer(input_pil, None, None, prompt, lora_adapter, 0, True, guidance_scale, steps, 1.0, True, True)
     return result, seed, last
+
 
 # ============================================================
 # UI
@@ -1147,15 +1181,14 @@ with gr.Blocks() as demo:
                             label="Derived Type (from Image 1)",
                             choices=[
                                 "None",
-                                "Pose (DWPose: body+hands+face)",
-                                "Pose (DWPose: face-only)",
+                                "Pose (DWPose / rtmlib)",
                                 "Depth (Depth Anything V2 Small)",
                             ],
                             value="None",
                         )
                         derived_use_gpu = gr.Checkbox(label="Use GPU for derived model", value=False)
                         derived_max_people = gr.Slider(
-                            label="Max people (unused for DWPose)",
+                            label="Max people (pose)",
                             minimum=1,
                             maximum=10,
                             step=1,
@@ -1183,6 +1216,7 @@ with gr.Blocks() as demo:
                         value=True,
                     )
 
+        # On LoRA selection: preset prompt + toggle Image 2
         lora_adapter.change(
             fn=on_lora_change_ui,
             inputs=[lora_adapter, prompt, extras_condition_only],
@@ -1242,10 +1276,12 @@ with gr.Blocks() as demo:
         outputs=[output_image, seed, last_output],
     )
 
+    # Output routing buttons
     btn_out_to_img1.click(fn=set_output_as_image1, inputs=[last_output], outputs=[input_image_1])
     btn_out_to_img2.click(fn=set_output_as_image2, inputs=[last_output], outputs=[input_image_2])
     btn_out_to_extra.click(fn=set_output_as_extra, inputs=[last_output, input_images_extra], outputs=[input_images_extra])
 
+    # Derived conditioning: append pose/depth map as extra ref (UI shows preview)
     add_derived_btn.click(
         fn=add_derived_ref,
         inputs=[input_image_1, input_images_extra, derived_type, derived_use_gpu, derived_max_people],
