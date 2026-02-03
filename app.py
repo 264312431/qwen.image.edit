@@ -2,6 +2,23 @@ import os
 import re
 import gc
 import traceback
+import os
+import pathlib
+import tempfile
+
+# ------------------------------------------------------------
+# ZeroGPU fix: make Gradio's temp/upload dir live on shared disk
+# instead of /tmp (which may not be shared with the GPU worker).
+# ------------------------------------------------------------
+_SHARED_TMP = os.environ.get("GRADIO_TEMP_DIR", "/home/user/.cache/gradio_tmp")
+pathlib.Path(_SHARED_TMP).mkdir(parents=True, exist_ok=True)
+
+# Gradio uses GRADIO_TEMP_DIR for caching/uploads
+os.environ["GRADIO_TEMP_DIR"] = _SHARED_TMP
+
+# Some libs also rely on TMPDIR/tempfile
+os.environ.setdefault("TMPDIR", _SHARED_TMP)
+tempfile.tempdir = _SHARED_TMP
 import gradio as gr
 import numpy as np
 import spaces
