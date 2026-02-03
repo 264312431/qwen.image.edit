@@ -3,7 +3,7 @@ git+https://github.com/huggingface/accelerate.git
 git+https://github.com/huggingface/diffusers.git
 git+https://github.com/huggingface/peft.git
 
-huggingface_hub<1.0
+huggingface_hub
 
 sentencepiece
 torchvision
@@ -14,8 +14,3 @@ hf_xet
 torch
 numpy
 av
-
-rtmlib
-onnxruntime
-opencv-python-headless
-opencv-contrib-python-headless
