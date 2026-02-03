@@ -1,36 +1,39 @@
+# app.py
+# Complete, self-contained Gradio app with:
+#  1) Robust "ensure_pil_rgb" to avoid /tmp/gradio path issues across ZeroGPU workers
+#  2) Per-process GRADIO_TEMP_DIR to reduce temp collisions
+#  3) Qwen2.5-VL RoPE patch to avoid cublasSgemmStridedBatched failures (broadcast multiply instead)
+#  4) Extra debug logging around inputs, image routing, and prompt/token lengths
+
 import os
 import re
 import gc
 import traceback
-import os
-import pathlib
-import tempfile
+import random
+import time
+from typing import Iterable, Optional
 
-# ------------------------------------------------------------
-# ZeroGPU fix: make Gradio's temp/upload dir live on shared disk
-# instead of /tmp (which may not be shared with the GPU worker).
-# ------------------------------------------------------------
-_SHARED_TMP = os.environ.get("GRADIO_TEMP_DIR", "/home/user/.cache/gradio_tmp")
-pathlib.Path(_SHARED_TMP).mkdir(parents=True, exist_ok=True)
+# -------------------------------
+# Temp-dir hardening (helps when multiple users hit the Space)
+# -------------------------------
+# IMPORTANT: This doesn't magically share files between runtimes, but it reduces collisions
+# and makes temp behavior more deterministic.
+if not os.environ.get("GRADIO_TEMP_DIR"):
+    _pid = os.getpid()
+    _tmp = f"/tmp/gradio_{_pid}"
+    os.makedirs(_tmp, exist_ok=True)
+    os.environ["GRADIO_TEMP_DIR"] = _tmp
 
-# Gradio uses GRADIO_TEMP_DIR for caching/uploads
-os.environ["GRADIO_TEMP_DIR"] = _SHARED_TMP
-
-# Some libs also rely on TMPDIR/tempfile
-os.environ.setdefault("TMPDIR", _SHARED_TMP)
-tempfile.tempdir = _SHARED_TMP
 import gradio as gr
 import numpy as np
 import spaces
 import torch
-import random
-import cv2
 from PIL import Image, ImageDraw
-from typing import Iterable, Optional
 
 from transformers import (
     AutoProcessor,
     RTDetrForObjectDetection,
+    VitPoseForPoseEstimation,
     AutoImageProcessor,
     AutoModelForDepthEstimation,
 )
@@ -40,6 +43,69 @@ from safetensors.torch import load_file as safetensors_load_file
 
 from gradio.themes import Soft
 from gradio.themes.utils import colors, fonts, sizes
+
+# ============================================================
+# Qwen2.5-VL RoPE patch (avoid cublas batched GEMM)
+# ============================================================
+
+def patch_qwen25vl_rope_gemm_to_mul():
+    """
+    The observed crash:
+      RuntimeError: CUDA error: CUBLAS_STATUS_INVALID_VALUE
+      ... modeling_qwen2_5_vl.py line ~521
+      freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(2, 3)
+
+    This patches Qwen2.5-VL rotary embedding to compute the outer product
+    via broadcast multiply instead of batched GEMM.
+    """
+    try:
+        import transformers.models.qwen2_5_vl.modeling_qwen2_5_vl as m
+
+        Rotary = getattr(m, "Qwen2_5_VLRotaryEmbedding", None)
+        if Rotary is None:
+            print("[patch] Qwen2_5_VLRotaryEmbedding not found; skipping RoPE patch.")
+            return
+
+        # Guard: only patch once
+        if getattr(Rotary, "_rope_mul_patch_applied", False):
+            print("[patch] RoPE patch already applied.")
+            return
+
+        def safe_forward(self, x, position_ids):
+            """
+            Return (cos, sin) with shapes compatible with original.
+            """
+            inv_freq = self.inv_freq.to(device=x.device)
+
+            # position_ids is typically (bs, seq) or (seq,)
+            if position_ids.dim() == 1:
+                position_ids_ = position_ids.unsqueeze(0)  # (1, seq)
+            else:
+                position_ids_ = position_ids  # (bs, seq)
+
+            # Outer product via broadcast:
+            # inv: (1,1,dim/2,1)
+            # pos: (bs,1,1,seq)
+            # freqs: (bs,1,seq,dim/2)
+            inv = inv_freq[None, None, :, None].float()
+            pos = position_ids_[:, None, None, :].float()
+            freqs = (inv * pos).transpose(2, 3)
+
+            # Original commonly duplicates for sin/cos on last dim
+            emb = torch.cat((freqs, freqs), dim=-1)  # (bs,1,seq,dim)
+
+            cos = emb.cos().to(dtype=x.dtype)
+            sin = emb.sin().to(dtype=x.dtype)
+            return cos, sin
+
+        Rotary.forward = safe_forward
+        Rotary._rope_mul_patch_applied = True
+        print("[patch] Patched Qwen2.5-VL RoPE to avoid cublas batched GEMM.")
+    except Exception as e:
+        print("[patch] Failed to patch RoPE:", repr(e))
+
+
+patch_qwen25vl_rope_gemm_to_mul()
 
 # ============================================================
 # Theme
@@ -125,6 +191,8 @@ orange_red_theme = OrangeRedTheme()
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+print("===== Application Startup at", time.strftime("%Y-%m-%d %H:%M:%S"), "=====")
+print("GRADIO_TEMP_DIR =", os.environ.get("GRADIO_TEMP_DIR"))
 print("CUDA_VISIBLE_DEVICES=", os.environ.get("CUDA_VISIBLE_DEVICES"))
 print("torch.__version__ =", torch.__version__)
 print("torch.version.cuda =", torch.version.cuda)
@@ -197,6 +265,7 @@ def _load_pipe_with_version(version: str) -> QwenImageEditPlusPipeline:
     return p
 
 
+# Forgiving load: try env/default version, fallback to v19 if it fails
 try:
     pipe = _load_pipe_with_version(AIO_VERSION)
 except Exception:
@@ -208,6 +277,7 @@ except Exception:
     AIO_VERSION_SOURCE = "fallback_to_v19"
     pipe = _load_pipe_with_version(AIO_VERSION)
 
+# Apply FA3 Optimization
 try:
     pipe.transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
     print("Flash Attention 3 Processor set successfully.")
@@ -217,168 +287,212 @@ except Exception as e:
 MAX_SEED = np.iinfo(np.int32).max
 
 # ============================================================
-# Derived conditioning: DWPose + Depth
+# Robust image coercion (prevents /tmp/gradio FileNotFound crashes)
 # ============================================================
 
+def ensure_pil_rgb(x, *, label: str = "") -> Optional[Image.Image]:
+    """
+    Accepts:
+      - PIL.Image
+      - numpy arrays
+      - Gallery tuples (img, caption)
+      - dict payloads with path/name
+      - file path strings (best-effort)
+    Returns PIL RGB or None.
+    """
+    if x is None:
+        return None
+
+    # Gallery often returns (img, caption)
+    if isinstance(x, tuple) and len(x) >= 1:
+        x = x[0]
+
+    # Sometimes dict payloads
+    if isinstance(x, dict):
+        path = x.get("path") or x.get("name")
+        if path:
+            x = path
+
+    if isinstance(x, Image.Image):
+        return x.convert("RGB")
+
+    if isinstance(x, np.ndarray):
+        try:
+            return Image.fromarray(x).convert("RGB")
+        except Exception:
+            return None
+
+    if isinstance(x, str):
+        # Path-based input: may fail on ZeroGPU worker if file isn't present.
+        exists = os.path.exists(x)
+        print(f"[DEBUG][ensure_pil_rgb] {label} got filepath: {x!r} exists={exists}")
+        if not exists:
+            # Return None so caller can show a meaningful error (instead of crashing).
+            return None
+        try:
+            return Image.open(x).convert("RGB")
+        except Exception as e:
+            print(f"[DEBUG][ensure_pil_rgb] {label} PIL open failed: {e!r}")
+            return None
+
+    # Last resort
+    try:
+        return Image.fromarray(np.array(x)).convert("RGB")
+    except Exception:
+        return None
+
+
+# ============================================================
+# Derived conditioning (Transformers): Pose + Depth
+# ============================================================
+
+POSE_MODEL_ID = "usyd-community/vitpose-base-simple"
+POSE_DETECTOR_ID = "PekingU/rtdetr_r50vd_coco_o365"
 DEPTH_MODEL_ID = "depth-anything/Depth-Anything-V2-Small-hf"
 
-# Lazy caches keyed by device string ("cpu" / "cuda")
-_DWPOSE_CACHE = {}
+_POSE_CACHE = {}
 _DEPTH_CACHE = {}
+
+COCO17_EDGES = [
+    (0, 1), (0, 2), (1, 3), (2, 4),
+    (5, 6),
+    (5, 7), (7, 9),
+    (6, 8), (8, 10),
+    (5, 11), (6, 12), (11, 12),
+    (11, 13), (13, 15),
+    (12, 14), (14, 16),
+]
 
 
 def _derived_device(use_gpu: bool) -> torch.device:
     return torch.device("cuda" if (use_gpu and torch.cuda.is_available()) else "cpu")
 
 
+def _load_pose_models(dev: torch.device):
+    key = str(dev)
+    if key in _POSE_CACHE:
+        return _POSE_CACHE[key]
+
+    det_proc = AutoProcessor.from_pretrained(POSE_DETECTOR_ID)
+    det_model = RTDetrForObjectDetection.from_pretrained(POSE_DETECTOR_ID).to(dev)
+
+    pose_proc = AutoProcessor.from_pretrained(POSE_MODEL_ID)
+    pose_model = VitPoseForPoseEstimation.from_pretrained(POSE_MODEL_ID).to(dev)
+
+    det_model.eval()
+    pose_model.eval()
+
+    _POSE_CACHE[key] = (det_proc, det_model, pose_proc, pose_model)
+    return _POSE_CACHE[key]
+
+
 def _load_depth_models(dev: torch.device):
     key = str(dev)
     if key in _DEPTH_CACHE:
         return _DEPTH_CACHE[key]
+
     proc = AutoImageProcessor.from_pretrained(DEPTH_MODEL_ID)
     model = AutoModelForDepthEstimation.from_pretrained(DEPTH_MODEL_ID).to(dev)
     model.eval()
+
     _DEPTH_CACHE[key] = (proc, model)
     return _DEPTH_CACHE[key]
 
 
-def _load_dwpose(use_gpu: bool, *, to_openpose: bool = True, mode: str = "balanced", backend: str = "onnxruntime"):
-    """
-    DWPose-ish wholebody via rtmlib Wholebody (RTMW-DW by default in rtmlib downloads).
-    """
-    key = ("cuda" if (use_gpu and torch.cuda.is_available()) else "cpu", bool(to_openpose), str(mode), str(backend))
-    if key in _DWPOSE_CACHE:
-        return _DWPOSE_CACHE[key]
+def _draw_skeleton_on_blank(
+    size: tuple[int, int],
+    persons_keypoints: list[np.ndarray],
+    persons_scores: list[np.ndarray],
+    kp_thresh: float = 0.20,
+    point_r: int = 3,
+    line_w: int = 3,
+) -> Image.Image:
+    w, h = size
+    canvas = Image.new("RGB", (w, h), (0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
 
-    try:
-        from rtmlib import Wholebody
-    except Exception as e:
-        raise gr.Error(
-            "rtmlib not available. Add `rtmlib` to requirements.txt.\n"
-            f"Import error: {e}"
-        )
+    for kps, sc in zip(persons_keypoints, persons_scores):
+        for a, b in COCO17_EDGES:
+            if a >= len(sc) or b >= len(sc):
+                continue
+            if sc[a] < kp_thresh or sc[b] < kp_thresh:
+                continue
+            xa, ya = float(kps[a, 0]), float(kps[a, 1])
+            xb, yb = float(kps[b, 0]), float(kps[b, 1])
+            draw.line([(xa, ya), (xb, yb)], fill=(255, 255, 255), width=line_w)
 
-    device_str = "cuda" if (use_gpu and torch.cuda.is_available()) else "cpu"
-    try:
-        model = Wholebody(
-            to_openpose=bool(to_openpose),
-            mode=str(mode),
-            backend=str(backend),
-            device=device_str,
-        )
-    except Exception as e:
-        if device_str == "cuda":
-            print(f"⚠️ rtmlib Wholebody CUDA init failed: {e} -> falling back to CPU")
-            model = Wholebody(
-                to_openpose=bool(to_openpose),
-                mode=str(mode),
-                backend=str(backend),
-                device="cpu",
+        for i in range(min(len(sc), len(kps))):
+            if sc[i] < kp_thresh:
+                continue
+            x, y = float(kps[i, 0]), float(kps[i, 1])
+            draw.ellipse(
+                [(x - point_r, y - point_r), (x + point_r, y + point_r)],
+                fill=(255, 255, 255),
+                outline=None,
             )
-        else:
-            raise
 
-    _DWPOSE_CACHE[key] = model
-    return model
+    return canvas
 
 
-def make_dwpose_map_debug(
+def make_pose_map(
     img: Image.Image,
     *,
     use_gpu: bool,
-    kp_thresh: float = 0.20,
-    to_openpose: bool = True,
-    openpose_skeleton: Optional[bool] = None,
+    mode: str,
+    det_thresh: float = 0.30,
+    max_people: int = 4,
 ) -> Image.Image:
-    """
-    Run rtmlib Wholebody and attempt to draw with rtmlib.draw_skeleton,
-    BUT includes verbose debugging prints so we can see shapes / K.
-
-    IMPORTANT:
-      - If to_openpose=True, outputs commonly have K=134 (openpose wholebody).
-      - If to_openpose=False, outputs commonly have K=133 (coco wholebody).
-      - rtmlib.draw_skeleton needs correct openpose_skeleton flag AND correct shape.
-    """
     img = img.convert("RGB")
-    wb = _load_dwpose(use_gpu=bool(use_gpu), to_openpose=bool(to_openpose))
-    bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+    dev = _derived_device(use_gpu)
+    det_proc, det_model, pose_proc, pose_model = _load_pose_models(dev)
 
-    keypoints, scores = wb(bgr)
+    w, h = img.size
 
-    # -------------------- DEBUGGER --------------------
-    kps = np.asarray(keypoints)
-    sc = np.asarray(scores)
+    if mode == "fast":
+        boxes = np.array([[0.0, 0.0, float(w), float(h)]], dtype=np.float32)
+    else:
+        inputs = det_proc(images=img, return_tensors="pt").to(dev)
+        with torch.no_grad():
+            outputs = det_model(**inputs)
 
-    print("[DWPose debug] keypoints type:", type(keypoints), "scores type:", type(scores))
-    print("[DWPose debug] kps.shape:", getattr(kps, "shape", None), "dtype:", getattr(kps, "dtype", None))
-    print("[DWPose debug] sc.shape :", getattr(sc, "shape", None), "dtype:", getattr(sc, "dtype", None))
+        results = det_proc.post_process_object_detection(
+            outputs,
+            target_sizes=torch.tensor([(h, w)], device=dev),
+            threshold=det_thresh,
+        )[0]
 
-    if isinstance(keypoints, list):
-        print("[DWPose debug] keypoints list len:", len(keypoints))
-    if isinstance(scores, list):
-        print("[DWPose debug] scores list len:", len(scores))
+        person_boxes = results["boxes"][results["labels"] == 0].detach().cpu().numpy()
 
-    try:
-        if hasattr(kps, "shape") and len(kps.shape) >= 2:
-            K = kps.shape[-2]  # works for (K,2) and (N,K,2)
-            print("[DWPose debug] inferred K (num keypoints):", int(K))
-    except Exception as e:
-        print("[DWPose debug] could not infer K:", e)
+        if person_boxes.size == 0:
+            boxes = np.array([[0.0, 0.0, float(w), float(h)]], dtype=np.float32)
+        else:
+            person_boxes[:, 2] = person_boxes[:, 2] - person_boxes[:, 0]
+            person_boxes[:, 3] = person_boxes[:, 3] - person_boxes[:, 1]
+            boxes = person_boxes.astype(np.float32)
 
-    try:
-        if kps.ndim == 3:
-            print("[DWPose debug] first person first 3 kpts:", kps[0, :3, :])
-            if sc.ndim >= 2:
-                print("[DWPose debug] first person first 3 scores:", sc[0, :3])
-        elif kps.ndim == 2:
-            print("[DWPose debug] first 3 kpts:", kps[:3, :])
-            if sc.ndim >= 1:
-                print("[DWPose debug] first 3 scores:", sc[:3])
-    except Exception as e:
-        print("[DWPose debug] sample print failed:", e)
-    # ------------------ END DEBUGGER ------------------
+    if boxes.shape[0] > max_people:
+        boxes = boxes[:max_people]
 
-    # Attempt to draw (this is what currently errors for you)
-    try:
-        from rtmlib import draw_skeleton
-    except Exception as e:
-        raise gr.Error(f"rtmlib draw_skeleton import failed: {e}")
+    pose_inputs = pose_proc(img, boxes=[boxes], return_tensors="pt").to(dev)
+    with torch.no_grad():
+        pose_outputs = pose_model(**pose_inputs)
 
-    canvas = np.zeros_like(bgr, dtype=np.uint8)
+    pose_results = pose_proc.post_process_pose_estimation(pose_outputs, boxes=[boxes])[0]
 
-    # IMPORTANT: draw_skeleton in your pasted code infers skeleton by num_keypoints,
-    # but also needs correct openpose_skeleton flag depending on whether K is openpose-style.
-    # For debug run, we allow:
-    #   - openpose_skeleton override if provided
-    #   - else: default to 'to_openpose' (best guess)
-    if openpose_skeleton is None:
-        openpose_skeleton = bool(to_openpose)
+    persons_kps, persons_sc = [], []
+    for pr in pose_results:
+        kps = pr["keypoints"].detach().cpu().numpy()
+        sc = pr["scores"].detach().cpu().numpy()
+        persons_kps.append(kps)
+        persons_sc.append(sc)
 
-    # Normalize shapes BEFORE calling draw_skeleton so it doesn't mis-read K as 2
-    kps2 = np.asarray(keypoints)
-    sc2 = np.asarray(scores)
+    if not persons_kps:
+        return Image.new("RGB", img.size, (0, 0, 0))
 
-    # If single instance comes back as (K,2) we must expand before draw_skeleton reads shape[1]
-    if kps2.ndim == 2 and kps2.shape[-1] == 2:
-        kps2 = kps2[None, :, :]
-    if sc2.ndim == 1:
-        sc2 = sc2[None, :]
-
-    # Now call rtmlib's draw
-    out = draw_skeleton(
-        canvas,
-        kps2,
-        sc2,
-        openpose_skeleton=bool(openpose_skeleton),
-        kpt_thr=float(kp_thresh),
-    )
-
-    out_rgb = cv2.cvtColor(out, cv2.COLOR_BGR2RGB)
-    return Image.fromarray(out_rgb)
+    return _draw_skeleton_on_blank(img.size, persons_kps, persons_sc)
 
 
 def make_depth_map(img: Image.Image, *, use_gpu: bool) -> Image.Image:
-    """Return a grayscale (RGB) depth map using Depth Anything V2 Small."""
     img = img.convert("RGB")
     dev = _derived_device(use_gpu)
     proc, model = _load_depth_models(dev)
@@ -403,15 +517,14 @@ def make_depth_map(img: Image.Image, *, use_gpu: bool) -> Image.Image:
     arr = arr / denom
 
     depth8 = (arr * 255.0).clip(0, 255).astype(np.uint8)
-    depth_img = Image.fromarray(depth8, mode="L").convert("RGB")
-    return depth_img
+    return Image.fromarray(depth8, mode="L").convert("RGB")
 
 
 def _append_to_gallery(existing, new_img: Image.Image):
     items = []
     if existing:
         for it in existing:
-            pil = _to_pil_rgb(it)
+            pil = ensure_pil_rgb(it, label="gallery_item")
             if pil is not None:
                 items.append(pil)
     items.append(new_img)
@@ -576,8 +689,8 @@ LORA_PRESET_PROMPTS = {
     "Any2Real_2601": "change the picture 1 to realistic photograph",
     "Semirealistic-photo-detailer": "transform the image to semi-realistic image",
     "AnyPose": "Make the person in image 1 do the exact same pose of the person in image 2. Changing the style and background of the image of the person in image 1 is undesirable, so don't do it. The new pose should be pixel accurate to the pose we are trying to copy. The position of the arms and head and legs should be the same as the pose we are trying to copy. Change the field of view and angle to match exactly image 2. Head tilt and eye gaze pose should match the person in image 2.",
-    "Hyperrealistic-Portrait": "Transform the image into an ultra-realistic photorealistic portrait with strict identity preservation, facing straight to the camera. Enhance pore-level skin textures, realistic moisture effects, and natural wet hair clumping against the skin. Apply cool-toned soft-box lighting with subtle highlights and shadows, maintain realistic green-hazel eye catchlights without synthetic gloss, and preserve soft natural lip texture. Use shallow depth of field with a clean bokeh background, an 85mm macro photographic look, and raw photo grading without retouching to maintain realism and original details.",
-    "Ultrarealistic-Portrait": "Transform the image into an ultra-realistic glamour portrait while strictly preserving the subject’s identity. Apply a close-up composition with a slight head tilt and a hand near the face, enhance cinematic directional lighting with dramatic fashion-style highlights, and refine makeup details including glowing skin, glossy lips, luminous highlighter, and defined eyes. Increase skin realism with detailed epidermal textures such as micropores, microhairs, subtle oil sheen, natural highlights, soft wrinkles, and subsurface scattering. Maintain a luxury fashion-magazine look in a 9:16 aspect ratio, preserving realism, facial structure, and original details without over-smoothing or retouching.",
+    "Hyperrealistic-Portrait": "Transform the image into an ultra-realistic photorealistic portrait with strict identity preservation, facing straight to the camera.",
+    "Ultrarealistic-Portrait": "Transform the image into an ultra-realistic glamour portrait while strictly preserving the subject’s identity.",
     "Upscale2K": "Upscale this picture to 4K resolution.",
     "BFS-Best-FaceSwap": "head_swap: start with Picture 1 as the base image, keeping its lighting, environment, and background. remove the head from Picture 1 completely and replace it with the head from Picture 2, strictly preserving the hair, eye color, and nose structure of Picture 2. copy the eye direction, head rotation, and micro-expressions from Picture 1. high quality, sharp details, 4k",
     "BFS-Best-FaceSwap-merge": "head_swap: start with Picture 1 as the base image, keeping its lighting, environment, and background. remove the head from Picture 1 completely and replace it with the head from Picture 2, strictly preserving the hair, eye color, and nose structure of Picture 2. copy the eye direction, head rotation, and micro-expressions from Picture 1. high quality, sharp details, 4k",
@@ -591,6 +704,7 @@ LOADED_ADAPTERS = set()
 
 def _round_to_multiple(x: int, m: int) -> int:
     return max(m, (int(x) // m) * m)
+
 
 def compute_canvas_dimensions_from_area(
     image: Image.Image,
@@ -606,6 +720,7 @@ def compute_canvas_dimensions_from_area(
     width = _round_to_multiple(int(width), int(multiple_of))
     height = _round_to_multiple(int(height), int(multiple_of))
     return width, height
+
 
 def get_target_area_for_lora(
     image: Image.Image,
@@ -643,31 +758,18 @@ def get_target_area_for_lora(
 
     return int(float(user_target_megapixels) * 1024 * 1024)
 
+
 # ============================================================
-# Helpers: multi-input routing + gallery normalization
+# Helpers: multi-input routing
 # ============================================================
 
 def lora_requires_two_images(lora_adapter: str) -> bool:
     return bool(ADAPTER_SPECS.get(lora_adapter, {}).get("requires_two_images", False))
 
+
 def image2_label_for_lora(lora_adapter: str) -> str:
     return str(ADAPTER_SPECS.get(lora_adapter, {}).get("image2_label", "Upload Reference (Image 2)"))
 
-def _to_pil_rgb(x) -> Optional[Image.Image]:
-    if x is None:
-        return None
-    if isinstance(x, tuple) and len(x) >= 1:
-        x = x[0]
-        if x is None:
-            return None
-    if isinstance(x, Image.Image):
-        return x.convert("RGB")
-    if isinstance(x, np.ndarray):
-        return Image.fromarray(x).convert("RGB")
-    try:
-        return Image.fromarray(np.array(x)).convert("RGB")
-    except Exception:
-        return None
 
 def build_labeled_images(
     img1: Image.Image,
@@ -689,6 +791,7 @@ def build_labeled_images(
             idx += 1
     return labeled
 
+
 # ============================================================
 # Helpers: BFS alpha key fix
 # ============================================================
@@ -708,12 +811,15 @@ def _inject_missing_alpha_keys(state_dict: dict) -> dict:
         full_alpha = f"{base}.alpha"
         if full_alpha not in state_dict:
             state_dict[full_alpha] = alpha_tensor
+
         if base.startswith("diffusion_model."):
             stripped_base = base[len("diffusion_model.") :]
             stripped_alpha = f"{stripped_base}.alpha"
             if stripped_alpha not in state_dict:
                 state_dict[stripped_alpha] = alpha_tensor
+
     return state_dict
+
 
 def _filter_to_diffusers_lora_keys(state_dict: dict) -> tuple[dict, dict]:
     keep_suffixes = (
@@ -757,6 +863,7 @@ def _filter_to_diffusers_lora_keys(state_dict: dict) -> tuple[dict, dict]:
     }
     return out, stats
 
+
 def _duplicate_stripped_prefix_keys(state_dict: dict, prefix: str = "diffusion_model.") -> dict:
     out = dict(state_dict)
     for k, v in list(state_dict.items()):
@@ -767,6 +874,7 @@ def _duplicate_stripped_prefix_keys(state_dict: dict, prefix: str = "diffusion_m
             out[stripped] = v
     return out
 
+
 def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: str, needs_alpha_fix: bool = False):
     try:
         pipe.load_lora_weights(repo, weight_name=weight_name, adapter_name=adapter_name)
@@ -774,10 +882,12 @@ def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: 
     except (KeyError, ValueError) as e:
         if not needs_alpha_fix:
             raise
+
         print(
             "⚠️ LoRA load failed (will try safe dict fallback). "
             f"Adapter={adapter_name!r} file={weight_name!r} error={type(e).__name__}: {e}"
         )
+
         local_path = hf_hub_download(repo_id=repo, filename=weight_name)
         sd = safetensors_load_file(local_path)
 
@@ -790,8 +900,10 @@ def _load_lora_weights_with_fallback(repo: str, weight_name: str, adapter_name: 
             f"kept={stats['kept']} dropped_patch={stats['dropped_patch']} "
             f"dropped_other={stats['dropped_other']} normalized_alpha={stats['normalized_alpha']}"
         )
+
         pipe.load_lora_weights(sd, adapter_name=adapter_name)
         return
+
 
 def _ensure_loaded_and_get_active_adapters(selected_lora: str):
     spec = ADAPTER_SPECS.get(selected_lora)
@@ -805,6 +917,7 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
         parts = spec.get("parts", [])
         if not parts:
             raise gr.Error(f"Package spec has no parts: {selected_lora}")
+
         for part in parts:
             repo = part["repo"]
             weights = part["weights"]
@@ -826,8 +939,10 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
                     raise gr.Error(f"Failed to load adapter part {selected_lora}/{adapter_name}: {e}")
             else:
                 print(f"--- Adapter part already loaded: {selected_lora} / {adapter_name} ---")
+
             adapter_names.append(adapter_name)
             adapter_weights.append(strength)
+
     else:
         repo = spec["repo"]
         weights = spec["weights"]
@@ -855,6 +970,7 @@ def _ensure_loaded_and_get_active_adapters(selected_lora: str):
 
     return adapter_names, adapter_weights
 
+
 # ============================================================
 # UI handlers
 # ============================================================
@@ -881,50 +997,51 @@ def on_lora_change_ui(selected_lora, current_prompt, current_extras_condition_on
 
     return prompt_update, img2_update, extras_update
 
-# ============================================================
-# UI helpers: output routing + derived conditioning
-# ============================================================
 
 def set_output_as_image1(last):
     if last is None:
         raise gr.Error("No output available yet.")
     return gr.update(value=last)
 
+
 def set_output_as_image2(last):
     if last is None:
         raise gr.Error("No output available yet.")
     return gr.update(value=last)
+
 
 def set_output_as_extra(last, existing_extra):
     if last is None:
         raise gr.Error("No output available yet.")
     return _append_to_gallery(existing_extra, last)
 
+
+# ============================================================
+# Derived conditioning UI action
+# ============================================================
+
 @spaces.GPU
-def add_derived_ref(
-    img1,
-    existing_extra,
-    derived_type,
-    derived_use_gpu,
-    derived_max_people,  # kept for UI compatibility; not used by dwpose here
-    derived_dwpose_to_openpose,
-    derived_dwpose_openpose_flag,
-):
-    if img1 is None:
-        raise gr.Error("Please upload Image 1 first.")
+def add_derived_ref(img1, existing_extra, derived_type, derived_use_gpu, derived_max_people):
+    img1_pil = ensure_pil_rgb(img1, label="image_1_for_derived")
+    if img1_pil is None:
+        raise gr.Error(
+            "Image 1 could not be read in the GPU worker. "
+            "If you uploaded via API or a prior session, re-upload the image."
+        )
 
     if derived_type == "None":
         return gr.update(value=existing_extra), gr.update(visible=False, value=None)
 
-    base = img1.convert("RGB")
+    base = img1_pil.convert("RGB")
 
-    if derived_type == "Pose (DWPose / rtmlib) [DEBUG]":
-        derived = make_dwpose_map_debug(
+    if derived_type == "Pose (ViTPose, fast)":
+        derived = make_pose_map(base, use_gpu=bool(derived_use_gpu), mode="fast")
+    elif derived_type == "Pose (ViTPose + RT-DETR detect)":
+        derived = make_pose_map(
             base,
             use_gpu=bool(derived_use_gpu),
-            kp_thresh=0.20,
-            to_openpose=bool(derived_dwpose_to_openpose),
-            openpose_skeleton=(None if derived_dwpose_openpose_flag == "Auto" else (derived_dwpose_openpose_flag == "True")),
+            mode="detect",
+            max_people=int(derived_max_people),
         )
     elif derived_type == "Depth (Depth Anything V2 Small)":
         derived = make_depth_map(base, use_gpu=bool(derived_use_gpu))
@@ -934,9 +1051,20 @@ def add_derived_ref(
     new_gallery = _append_to_gallery(existing_extra, derived)
     return gr.update(value=new_gallery), gr.update(visible=True, value=derived)
 
+
 # ============================================================
 # Inference
 # ============================================================
+
+def _debug_cuda_mem(prefix="[DEBUG][cuda]"):
+    if not torch.cuda.is_available():
+        return
+    try:
+        free, total = torch.cuda.mem_get_info()
+        print(f"{prefix} mem free={free/1e9:.2f}GB total={total/1e9:.2f}GB")
+    except Exception as e:
+        print(f"{prefix} mem_get_info failed: {e!r}")
+
 
 @spaces.GPU
 def infer(
@@ -958,9 +1086,31 @@ def infer(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    if input_image_1 is None:
-        raise gr.Error("Please upload Image 1.")
+    # -------------------- Robust image reads --------------------
+    img1 = ensure_pil_rgb(input_image_1, label="input_image_1")
+    img2 = ensure_pil_rgb(input_image_2, label="input_image_2") if input_image_2 is not None else None
 
+    # Debug what we actually received (helps track unexpected path payloads)
+    print("[DEBUG][infer] input types:",
+          type(input_image_1), type(input_image_2), type(input_images_extra))
+    print("[DEBUG][infer] img1_ok:", img1 is not None, "img2_ok:", (img2 is not None))
+
+    if img1 is None:
+        raise gr.Error(
+            "Could not read Image 1 inside the GPU worker. "
+            "This can happen if Gradio passed a temp file path that isn't present in the worker. "
+            "Please re-upload Image 1 and try again."
+        )
+
+    # Normalize extra images (Gallery) to PIL RGB
+    extra_imgs: list[Image.Image] = []
+    if input_images_extra:
+        for i, item in enumerate(input_images_extra):
+            pil = ensure_pil_rgb(item, label=f"gallery[{i}]")
+            if pil is not None:
+                extra_imgs.append(pil)
+
+    # -------------------- Adapter handling --------------------
     if lora_adapter == NONE_LORA:
         try:
             pipe.set_adapters([], adapter_weights=[])
@@ -971,34 +1121,28 @@ def infer(
         adapter_names, adapter_weights = _ensure_loaded_and_get_active_adapters(lora_adapter)
         pipe.set_adapters(adapter_names, adapter_weights=adapter_weights)
 
+    # -------------------- Seed / prompts --------------------
     if randomize_seed:
         seed = random.randint(0, MAX_SEED)
 
     generator = torch.Generator(device=device).manual_seed(seed)
+
     negative_prompt = (
         "worst quality, low quality, bad anatomy, bad hands, text, error, missing fingers, "
         "extra digit, fewer digits, cropped, jpeg artifacts, signature, watermark, username, blurry"
     )
 
-    img1 = input_image_1.convert("RGB")
-    img2 = input_image_2.convert("RGB") if input_image_2 is not None else None
-
-    extra_imgs: list[Image.Image] = []
-    if input_images_extra:
-        for item in input_images_extra:
-            pil = _to_pil_rgb(item)
-            if pil is not None:
-                extra_imgs.append(pil)
-
+    # If a LoRA requires image2, enforce
     if lora_requires_two_images(lora_adapter) and img2 is None:
         raise gr.Error("This LoRA needs two images. Please upload Image 2 as well.")
 
+    # Label images as image_1, image_2, image_3...
     labeled = build_labeled_images(img1, img2, extra_imgs)
-
     pipe_images = list(labeled.values())
     if len(pipe_images) == 1:
         pipe_images = pipe_images[0]
 
+    # Canvas sizing
     target_area = get_target_area_for_lora(img1, lora_adapter, float(target_megapixels))
     width, height = compute_canvas_dimensions_from_area(
         img1,
@@ -1006,44 +1150,87 @@ def infer(
         multiple_of=int(pipe.vae_scale_factor * 2),
     )
 
+    # VAE indices (conditioning-only extras)
     vae_image_indices = None
     if extras_condition_only:
         if isinstance(pipe_images, list) and len(pipe_images) > 2:
             vae_image_indices = [0, 1] if len(pipe_images) >= 2 else [0]
 
-    try:
-        print(
-            "[DEBUG][infer] submitting request | "
-            f"lora_adapter={lora_adapter!r} seed={seed} prompt={prompt!r}"
-        )
+    # -------------------- Extra debug logs --------------------
+    prompt_s = "" if prompt is None else str(prompt)
+    print(
+        "[DEBUG][infer] submitting request | "
+        f"lora_adapter={lora_adapter!r} seed={seed} "
+        f"prompt_len={len(prompt_s)} steps={steps} true_cfg_scale={guidance_scale} "
+        f"target_mp={target_megapixels} canvas=({width}x{height}) "
+        f"n_images={(len(pipe_images) if isinstance(pipe_images, list) else 1)} "
+        f"vae_image_indices={vae_image_indices} pad_to_canvas={bool(pad_to_canvas)}"
+    )
+    print("[DEBUG][infer] image_1 size:", img1.size, "image_2 size:", (img2.size if img2 else None))
+    if extra_imgs:
+        print("[DEBUG][infer] extra_imgs:", [im.size for im in extra_imgs][:8], ("..." if len(extra_imgs) > 8 else ""))
 
+    # Optional: log token count (if tokenizer exists)
+    try:
+        tok = getattr(pipe, "tokenizer", None)
+        if tok is not None and prompt_s:
+            ids = tok(prompt_s, return_tensors="pt", truncation=True).input_ids
+            print("[DEBUG][infer] prompt token_count:", int(ids.shape[-1]))
+    except Exception as e:
+        print("[DEBUG][infer] token_count failed:", repr(e))
+
+    _debug_cuda_mem(prefix="[DEBUG][cuda][before]")
+
+    # -------------------- Run --------------------
+    try:
         result = pipe(
             image=pipe_images,
-            prompt=prompt,
+            prompt=prompt_s,
             negative_prompt=negative_prompt,
             height=height,
             width=width,
-            num_inference_steps=steps,
+            num_inference_steps=int(steps),
             generator=generator,
-            true_cfg_scale=guidance_scale,
+            true_cfg_scale=float(guidance_scale),
             vae_image_indices=vae_image_indices,
             pad_to_canvas=bool(pad_to_canvas),
         ).images[0]
         return result, seed, result
+    except Exception:
+        print("---- [ERROR][infer] exception ----")
+        print(traceback.format_exc())
+        print("---------------------------------")
+        raise
     finally:
+        _debug_cuda_mem(prefix="[DEBUG][cuda][after]")
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+
 @spaces.GPU
 def infer_example(input_image, prompt, lora_adapter):
-    if input_image is None:
+    img = ensure_pil_rgb(input_image, label="example_image")
+    if img is None:
         return None, 0, None
-    input_pil = input_image.convert("RGB")
     guidance_scale = 1.0
     steps = 4
-    result, seed, last = infer(input_pil, None, None, prompt, lora_adapter, 0, True, guidance_scale, steps, 1.0, True, True)
+    result, seed, last = infer(
+        img,
+        None,
+        None,
+        prompt,
+        lora_adapter,
+        0,
+        True,
+        guidance_scale,
+        steps,
+        1.0,
+        True,
+        True,
+    )
     return result, seed, last
+
 
 # ============================================================
 # UI
@@ -1066,9 +1253,9 @@ with gr.Blocks() as demo:
     with gr.Column(elem_id="col-container"):
         gr.Markdown("# **Qwen-Image-Edit-2511-LoRAs-Fast**", elem_id="main-title")
         gr.Markdown(
-            "Perform diverse image edits using specialized "
-            "[LoRA](https://huggingface.co/models?other=base_model:adapter:Qwen/Qwen-Image-Edit-2511) adapters for the "
-            "[Qwen-Image-Edit](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) model. Uses a Diffusers compatible extraction of the transformers from Phr00t's Rapid AIO merge. If a different AIO version is desired, copy the space and set the space variable to change version.'"
+            "Perform diverse image edits using specialized LoRA adapters for "
+            "Qwen-Image-Edit-2511. Includes safeguards for ZeroGPU file-path uploads "
+            "and a RoPE patch to avoid certain CUDA cublas failures."
         )
         gr.Markdown(aio_status_line)
 
@@ -1096,7 +1283,6 @@ with gr.Blocks() as demo:
 
             with gr.Column():
                 output_image = gr.Image(label="Output Image", interactive=False, format="png", height=353)
-
                 last_output = gr.State(value=None)
 
                 with gr.Row():
@@ -1126,33 +1312,21 @@ with gr.Blocks() as demo:
                             label="Derived Type (from Image 1)",
                             choices=[
                                 "None",
-                                "Pose (DWPose / rtmlib) [DEBUG]",
+                                "Pose (ViTPose, fast)",
+                                "Pose (ViTPose + RT-DETR detect)",
                                 "Depth (Depth Anything V2 Small)",
                             ],
                             value="None",
                         )
                         derived_use_gpu = gr.Checkbox(label="Use GPU for derived model", value=False)
-
-                        # kept for UI compatibility (not used by dwpose here)
                         derived_max_people = gr.Slider(
-                            label="Max people (unused for dwpose)",
+                            label="Max people (pose detect mode)",
                             minimum=1,
                             maximum=10,
                             step=1,
                             value=4,
                         )
-
-                        derived_dwpose_to_openpose = gr.Checkbox(
-                            label="DWPose output: to_openpose=True (likely K=134)",
-                            value=True,
-                        )
-                        derived_dwpose_openpose_flag = gr.Dropdown(
-                            label="draw_skeleton openpose_skeleton flag",
-                            choices=["Auto", "True", "False"],
-                            value="Auto",
-                        )
-
-                        add_derived_btn = gr.Button("➕ Add derived ref to Extras (and print debug to logs)")
+                        add_derived_btn = gr.Button("➕ Add derived ref to Extras (conditioning-only recommended)")
 
                     seed = gr.Slider(label="Seed", minimum=0, maximum=MAX_SEED, step=1, value=0)
                     randomize_seed = gr.Checkbox(label="Randomize Seed", value=True)
@@ -1174,6 +1348,7 @@ with gr.Blocks() as demo:
                         value=True,
                     )
 
+        # On LoRA selection: preset prompt + toggle Image 2
         lora_adapter.change(
             fn=on_lora_change_ui,
             inputs=[lora_adapter, prompt, extras_condition_only],
@@ -1185,26 +1360,6 @@ with gr.Blocks() as demo:
                 ["examples/5.jpg", "Remove shadows and relight the image using soft lighting.", "Light-Restoration"],
                 ["examples/4.jpg", "Use a subtle golden-hour filter with smooth light diffusion.", "Relight"],
                 ["examples/2.jpeg", "Rotate the camera 45 degrees to the left.", "Multiple-Angles"],
-                [
-                    "examples/12.jpg",
-                    "flatcolor Desaturate the image and lower the contrast to create a flat, ungraded look similar to a camera log profile. Preserve details in the highlights and shadows.",
-                    "Flat-Log",
-                ],
-                ["examples/7.jpg", "Light source from the Right Rear", "Multi-Angle-Lighting"],
-                ["examples/10.jpeg", "Upscale the image.", "Upscale-Image"],
-                ["examples/7.jpg", "Light source from the Below", "Multi-Angle-Lighting"],
-                ["examples/2.jpeg", "Switch the camera to a top-down right corner view.", "Multiple-Angles"],
-                [
-                    "examples/9.jpg",
-                    "The camera moves slightly forward as sunlight breaks through the clouds, casting a soft glow around the character's silhouette in the mist. Realistic cinematic style, atmospheric depth.",
-                    "Next-Scene",
-                ],
-                ["examples/8.jpg", "Make the subjects skin details more prominent and natural.", "Edit-Skin"],
-                ["examples/6.jpg", "Switch the camera to a bottom-up view.", "Multiple-Angles"],
-                ["examples/6.jpg", "Rotate the camera 180 degrees upside down.", "Multiple-Angles"],
-                ["examples/4.jpg", "Rotate the camera 45 degrees to the right.", "Multiple-Angles"],
-                ["examples/4.jpg", "Switch the camera to a top-down view.", "Multiple-Angles"],
-                ["examples/4.jpg", "Switch the camera to a wide-angle lens.", "Multiple-Angles"],
                 ["examples/11.jpg", "Upscale this picture to 4K resolution.", "Upscale2K"],
             ],
             inputs=[input_image_1, prompt, lora_adapter],
@@ -1233,21 +1388,15 @@ with gr.Blocks() as demo:
         outputs=[output_image, seed, last_output],
     )
 
+    # Output routing buttons
     btn_out_to_img1.click(fn=set_output_as_image1, inputs=[last_output], outputs=[input_image_1])
     btn_out_to_img2.click(fn=set_output_as_image2, inputs=[last_output], outputs=[input_image_2])
     btn_out_to_extra.click(fn=set_output_as_extra, inputs=[last_output, input_images_extra], outputs=[input_images_extra])
 
+    # Derived conditioning button
     add_derived_btn.click(
         fn=add_derived_ref,
-        inputs=[
-            input_image_1,
-            input_images_extra,
-            derived_type,
-            derived_use_gpu,
-            derived_max_people,
-            derived_dwpose_to_openpose,
-            derived_dwpose_openpose_flag,
-        ],
+        inputs=[input_image_1, input_images_extra, derived_type, derived_use_gpu, derived_max_people],
         outputs=[input_images_extra, derived_preview],
     )
 
