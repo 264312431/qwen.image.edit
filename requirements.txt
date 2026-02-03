@@ -12,3 +12,6 @@ hf_xet
 torch
 numpy
 av
+easy-dwpose
+onnxruntime
+opencv-python-headless
