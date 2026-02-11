@@ -1102,14 +1102,14 @@ with gr.Blocks() as demo:
     with gr.Column(elem_id="col-container"):
         gr.Markdown("# **Qwen-Image-Edit-2511-LoRAs-Fast**", elem_id="main-title")
         gr.Markdown(
-            f"""This experimental space for QIE-2511 utilizes extracted transformers of Phr00t’s Rapid AIO merge with LoRA support and a couple of extra features:
+            f"""This **experimental** space for [QIE-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) utilizes [extracted transformers](https://huggingface.co/Pr0f3ssi0n4ln00b/Phr00t-Qwen-Rapid-AIO) of [Phr00t’s Rapid AIO merge](https://huggingface.co/Phr00t/Qwen-Image-Edit-Rapid-AIO) and FA3-optimization with [LoRA](https://huggingface.co/models?other=base_model:adapter:Qwen/Qwen-Image-Edit-2511) support and a couple of extra features:
 
 - Optional conditioning-only routing for extra reference latents
 - Uncapped canvas resolution
 - Optional VAE tiling for high resolutions
 - Optional depth mapping for conditioning
 - Optional routing of output to input for further iterations
-- Optional alternative decoder VAE (Wan2x 2×)
+- Optional alternative decoder [VAE](https://huggingface.co/spacepxl/Wan2.1-VAE-upscale2x/tree/main/diffusers/Wan2.1_VAE_upscale2x_imageonly_real_v1)
 
 Current environment is running **{AIO_VERSION}** of the Rapid AIO. Duplicate the space and set the **AIO_VERSION** space variable to use a different version."""
         )
@@ -1187,7 +1187,7 @@ Current environment is running **{AIO_VERSION}** of the Rapid AIO. Duplicate the
                     resolution_multiple = gr.Dropdown(
                         label="Resolution lattice multiple (anti-drift)",
                         choices=[32, 56, 112],
-                        value=56,
+                        value=32,
                         interactive=True,
                     )
                     vae_ref_megapixels = gr.Slider(
