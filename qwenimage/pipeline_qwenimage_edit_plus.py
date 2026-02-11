@@ -520,6 +520,11 @@ class QwenImageEditPlusPipeline(DiffusionPipeline, QwenImageLoraLoaderMixin):
         callback_on_step_end_tensor_inputs: List[str] = ["latents"],
         max_sequence_length: int = 512,
     ):
+        """Run Qwen-Image-Edit inference.
+
+        Note: diffusers' `replace_example_docstring` decorator expects the wrapped
+        function to have a docstring; without it, Space startup fails.
+        """
         # ---- determine input size ----
         if isinstance(image, list):
             image_size = image[0].size
