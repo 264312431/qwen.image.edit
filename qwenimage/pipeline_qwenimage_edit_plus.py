@@ -522,8 +522,7 @@ class QwenImageEditPlusPipeline(DiffusionPipeline, QwenImageLoraLoaderMixin):
     ):
         """Run Qwen-Image-Edit inference.
 
-        Note: diffusers' `replace_example_docstring` decorator expects the wrapped
-        function to have a docstring; without it, Space startup fails.
+        Examples:
         """
         # ---- determine input size ----
         if isinstance(image, list):
