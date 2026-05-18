@@ -119,8 +119,9 @@ print("Using device:", device)
 # AIO version (Space variable)
 # ============================================================
 
-AIO_REPO_ID = "sdfafdfsdf/Phr00t-Qwen-Rapid-AIO"
+AIO_REPO_ID = "prithivMLmods/Qwen-Image-Edit-Rapid-AIO-V19"
 DEFAULT_AIO_VERSION = "v19"
+FALLBACK_AIO_VERSION = "v19"
 
 _VER_RE = re.compile(r"^v\d+$")
 _DIGITS_RE = re.compile(r"^\d+$")
@@ -156,20 +157,20 @@ print(f"Using AIO_VERSION = {AIO_VERSION} ({AIO_VERSION_SOURCE})")
 
 from diffusers import FlowMatchEulerDiscreteScheduler  # noqa: F401
 from qwenimage.pipeline_qwenimage_edit_plus import QwenImageEditPlusPipeline
-from qwenimage.transformer_qwenimage import QwenImageTransformer2DModel
+from qwenimage.transformer_qwenimage import QwenDoubleStreamAttnProcessor2_0, QwenImageTransformer2DModel
 from qwenimage.qwen_fa3_processor import QwenDoubleStreamAttnProcessorFA3
 
 dtype = torch.bfloat16
+ENABLE_FA3 = os.environ.get("ENABLE_FA3", "").strip().lower() in {"1", "true", "yes", "on"}
+ATTENTION_BACKEND = "sdpa"
 
 
 def _load_pipe_with_version(version: str) -> QwenImageEditPlusPipeline:
-    sub = f"{version}/transformer"
-    print(f"📦 Loading AIO transformer: {AIO_REPO_ID} / {sub}")
+    print(f"📦 Loading AIO transformer from: {AIO_REPO_ID}")
     p = QwenImageEditPlusPipeline.from_pretrained(
         "Qwen/Qwen-Image-Edit-2511",
         transformer=QwenImageTransformer2DModel.from_pretrained(
             AIO_REPO_ID,
-            subfolder=sub,
             torch_dtype=dtype,
             device_map="cuda",
         ),
@@ -178,24 +179,49 @@ def _load_pipe_with_version(version: str) -> QwenImageEditPlusPipeline:
     return p
 
 
-# Forgiving load: try env/default version, fallback to v19 if it fails
+# Forgiving load: try env/default version, fallback to a known working version if it fails.
 try:
     pipe = _load_pipe_with_version(AIO_VERSION)
 except Exception as e:
-    print("❌ Failed to load requested AIO_VERSION. Falling back to v19.")
+    print(f"❌ Failed to load requested AIO_VERSION. Falling back to {FALLBACK_AIO_VERSION}.")
     print("---- exception ----")
     print(traceback.format_exc())
     print("-------------------")
-    AIO_VERSION = DEFAULT_AIO_VERSION
-    AIO_VERSION_SOURCE = "fallback_to_v19"
+    AIO_VERSION = FALLBACK_AIO_VERSION
+    AIO_VERSION_SOURCE = f"fallback_to_{FALLBACK_AIO_VERSION}"
     pipe = _load_pipe_with_version(AIO_VERSION)
 
-# Apply FA3 Optimization
-try:
+def _use_sdpa_attention() -> None:
+    global ATTENTION_BACKEND
+    pipe.transformer.set_attn_processor(QwenDoubleStreamAttnProcessor2_0())
+    ATTENTION_BACKEND = "sdpa"
+    print("Using standard PyTorch SDPA attention processor.")
+
+
+def _use_fa3_attention() -> None:
+    global ATTENTION_BACKEND
     pipe.transformer.set_attn_processor(QwenDoubleStreamAttnProcessorFA3())
-    print("Flash Attention 3 Processor set successfully.")
+    ATTENTION_BACKEND = "fa3"
+    print("Flash Attention 3 processor set successfully.")
+
+
+def _is_flash_attention_kernel_error(exc: BaseException) -> bool:
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).lower()
+    return (
+        "flash-attn" in text
+        or "flash_attn" in text
+        or "no kernel image is available for execution on the device" in text
+    )
+
+
+try:
+    if ENABLE_FA3:
+        _use_fa3_attention()
+    else:
+        _use_sdpa_attention()
 except Exception as e:
-    print(f"Warning: Could not set FA3 processor: {e}")
+    print(f"Warning: Could not set requested attention processor, falling back to SDPA: {e}")
+    _use_sdpa_attention()
 
 MAX_SEED = np.iinfo(np.int32).max
 
@@ -604,6 +630,54 @@ def build_labeled_images(
     return labeled
 
 
+def _append_to_gallery(existing, new_img) -> list[Image.Image]:
+    """Append new_img to an existing gallery list."""
+    items: list[Image.Image] = []
+    if existing:
+        for item in existing:
+            pil = _to_pil_rgb(item)
+            if pil is not None:
+                items.append(pil)
+    if new_img is not None:
+        pil = _to_pil_rgb(new_img)
+        if pil is not None:
+            items.append(pil)
+    return items
+
+
+def protect_highlights(image: Image.Image, strength: float = 0.35, threshold: float = 0.82) -> Image.Image:
+    """Apply a gentle shoulder curve to bright pixels to reduce clipped highlights."""
+    try:
+        amount = max(0.0, min(1.0, float(strength)))
+    except Exception:
+        amount = 0.0
+
+    if amount <= 0:
+        return image
+
+    arr = np.asarray(image.convert("RGB")).astype(np.float32) / 255.0
+    luminance = (
+        arr[:, :, 0] * 0.2126
+        + arr[:, :, 1] * 0.7152
+        + arr[:, :, 2] * 0.0722
+    )
+
+    knee = max(0.01, 1.0 - float(threshold))
+    mask = np.clip((luminance - float(threshold)) / knee, 0.0, 1.0)
+    mask = mask * mask * (3.0 - 2.0 * mask)
+
+    compressed_luminance = float(threshold) + (luminance - float(threshold)) * (1.0 - amount * 0.72 * mask)
+    ratio = np.divide(
+        compressed_luminance,
+        np.maximum(luminance, 1e-6),
+        out=np.ones_like(luminance),
+        where=luminance > 1e-6,
+    )
+
+    corrected = np.clip(arr * ratio[:, :, None], 0.0, 1.0)
+    return Image.fromarray((corrected * 255.0 + 0.5).astype(np.uint8), mode="RGB")
+
+
 # ============================================================
 # Helpers: BFS alpha key fix
 # ============================================================
@@ -937,6 +1011,8 @@ def infer(
     vae_ref_megapixels,
     decoder_vae,
     keep_decoder_2x,
+    highlight_protection,
+    highlight_protection_strength,
     progress=gr.Progress(track_tqdm=True),
 ):
     gc.collect()
@@ -963,8 +1039,11 @@ def infer(
     generator = torch.Generator(device=device).manual_seed(seed)
     negative_prompt = (
         "worst quality, low quality, bad anatomy, bad hands, text, error, missing fingers, "
-        "extra digit, fewer digits, cropped, jpeg artifacts, signature, watermark, username, blurry"
+        "extra digit, fewer digits, cropped, jpeg artifacts, signature, watermark, username, blurry, "
+        "overexposed, blown highlights, clipped whites, washed out, harsh lighting"
     )
+    true_cfg_scale = float(guidance_scale)
+    active_negative_prompt = negative_prompt if true_cfg_scale > 1.0 else None
 
     img1 = input_image_1.convert("RGB")
     img2 = input_image_2.convert("RGB") if input_image_2 is not None else None
@@ -1030,15 +1109,15 @@ def infer(
 
         _apply_vae_tiling(bool(vae_tiling))
 
-        result = pipe(
+        pipe_kwargs = dict(
             image=pipe_images,
             prompt=prompt,
-            negative_prompt=negative_prompt,
+            negative_prompt=active_negative_prompt,
             height=height,
             width=width,
             num_inference_steps=steps,
             generator=generator,
-            true_cfg_scale=guidance_scale,
+            true_cfg_scale=true_cfg_scale,
             vae_image_indices=vae_image_indices,
             pad_to_canvas=bool(pad_to_canvas),
             resolution_multiple=res_mult,
@@ -1046,7 +1125,23 @@ def infer(
             vae_ref_start_index=base_ref_count,
             decoder_vae=str(decoder_vae).lower(),
             keep_decoder_2x=bool(keep_decoder_2x),
-        ).images[0]
+        )
+
+        try:
+            result = pipe(**pipe_kwargs).images[0]
+        except RuntimeError as e:
+            if ATTENTION_BACKEND == "fa3" and _is_flash_attention_kernel_error(e):
+                print("⚠️ Flash Attention 3 is not compatible with this GPU/runtime. Retrying with SDPA attention.")
+                _use_sdpa_attention()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                result = pipe(**pipe_kwargs).images[0]
+            else:
+                raise
+
+        if bool(highlight_protection):
+            result = protect_highlights(result, strength=float(highlight_protection_strength))
+
         return result, seed, result
     finally:
         gc.collect()
@@ -1077,6 +1172,12 @@ def infer_example(input_image, prompt, lora_adapter):
         True,
         True,
         False,  # vae_tiling
+        32,     # resolution_multiple
+        0.0,    # vae_ref_megapixels
+        "qwen", # decoder_vae
+        False,  # keep_decoder_2x
+        True,   # highlight_protection
+        0.35,   # highlight_protection_strength
     )
     return result, seed, last
 
@@ -1207,6 +1308,17 @@ Current environment is running **{AIO_VERSION}** of the Rapid AIO. Duplicate the
                         label="Keep 2× output (wan2x only)",
                         value=False,
                     )
+                    highlight_protection = gr.Checkbox(
+                        label="Highlight protection (reduce overexposure)",
+                        value=True,
+                    )
+                    highlight_protection_strength = gr.Slider(
+                        label="Highlight protection strength",
+                        minimum=0.0,
+                        maximum=1.0,
+                        step=0.05,
+                        value=0.35,
+                    )
                     extras_condition_only = gr.Checkbox(
                         label="Extra references are conditioning-only (exclude from VAE)",
                         value=True,
@@ -1228,7 +1340,41 @@ Current environment is running **{AIO_VERSION}** of the Rapid AIO. Duplicate the
             inputs=[lora_adapter, prompt, extras_condition_only],
             outputs=[prompt, input_image_2, extras_condition_only],
         )
-        
+
+        gr.Examples(
+            examples=[
+                ["examples/5.jpg", "Remove shadows and relight the image using soft lighting.", "Light-Restoration"],
+                ["examples/4.jpg", "Use a subtle golden-hour filter with smooth light diffusion.", "Relight"],
+                ["examples/2.jpeg", "Rotate the camera 45 degrees to the left.", "Multiple-Angles"],
+                [
+                    "examples/12.jpg",
+                    "flatcolor Desaturate the image and lower the contrast to create a flat, ungraded look similar to a camera log profile. Preserve details in the highlights and shadows.",
+                    "Flat-Log",
+                ],
+                ["examples/7.jpg", "Light source from the Right Rear", "Multi-Angle-Lighting"],
+                ["examples/10.jpeg", "Upscale the image.", "Upscale-Image"],
+                ["examples/7.jpg", "Light source from the Below", "Multi-Angle-Lighting"],
+                ["examples/2.jpeg", "Switch the camera to a top-down right corner view.", "Multiple-Angles"],
+                [
+                    "examples/9.jpg",
+                    "The camera moves slightly forward as sunlight breaks through the clouds, casting a soft glow around the character's silhouette in the mist. Realistic cinematic style, atmospheric depth.",
+                    "Next-Scene",
+                ],
+                ["examples/8.jpg", "Make the subjects skin details more prominent and natural.", "Edit-Skin"],
+                ["examples/6.jpg", "Switch the camera to a bottom-up view.", "Multiple-Angles"],
+                ["examples/6.jpg", "Rotate the camera 180 degrees upside down.", "Multiple-Angles"],
+                ["examples/4.jpg", "Rotate the camera 45 degrees to the right.", "Multiple-Angles"],
+                ["examples/4.jpg", "Switch the camera to a top-down view.", "Multiple-Angles"],
+                ["examples/4.jpg", "Switch the camera to a wide-angle lens.", "Multiple-Angles"],
+                ["examples/11.jpg", "Upscale this picture to 4K resolution.", "Upscale2K"],
+            ],
+            inputs=[input_image_1, prompt, lora_adapter],
+            outputs=[output_image, seed, last_output],
+            fn=infer_example,
+            cache_examples=False,
+            label="Examples",
+        )
+
     run_button.click(
         fn=infer,
         inputs=[
@@ -1249,6 +1395,8 @@ Current environment is running **{AIO_VERSION}** of the Rapid AIO. Duplicate the
             vae_ref_megapixels,
             decoder_vae,
             keep_decoder_2x,
+            highlight_protection,
+            highlight_protection_strength,
         ],
         outputs=[output_image, seed, last_output],
     )
