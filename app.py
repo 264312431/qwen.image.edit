@@ -314,7 +314,7 @@ NONE_LORA = "None"
 ADAPTER_SPECS = {
     "Consistance": {
         "type": "single",
-        "repo": "Pr0f3ssi0n4ln00b/QIE_2511_Consistency_Lora",
+        "repo": "sdfafdfsdf/QIE_2511_Consistency_Lora",
         "weights": "qe2511_consis_alpha_patched.safetensors",
         "adapter_name": "Consistency",
         "strength": 0.6,
