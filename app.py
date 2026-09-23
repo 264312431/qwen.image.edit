@@ -1199,7 +1199,7 @@ aio_status_line = (
     f"({AIO_VERSION_SOURCE}; env `AIO_VERSION`={_AIO_ENV_RAW!r})"
 )
 
-with gr.Blocks() as demo:
+with gr.Blocks(delete_cache=(3600, 3600)) as demo:
     with gr.Column(elem_id="col-container"):
         gr.Markdown("# **Qwen-Image-Edit-2511-LoRAs-Fast**", elem_id="main-title")
         gr.Markdown(
