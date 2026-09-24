@@ -103,7 +103,7 @@ orange_red_theme = OrangeRedTheme()
 # Device
 # ============================================================
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+device = torch.device("cpu")
 
 print("CUDA_VISIBLE_DEVICES=", os.environ.get("CUDA_VISIBLE_DEVICES"))
 print("torch.__version__ =", torch.__version__)
@@ -172,10 +172,9 @@ def _load_pipe_with_version(version: str) -> QwenImageEditPlusPipeline:
         transformer=QwenImageTransformer2DModel.from_pretrained(
             AIO_REPO_ID,
             torch_dtype=dtype,
-            device_map="cuda",
         ),
         torch_dtype=dtype,
-    ).to(device)
+    )
     return p
 
 
@@ -1036,7 +1035,7 @@ def infer(
     if randomize_seed:
         seed = random.randint(0, MAX_SEED)
 
-    generator = torch.Generator(device=device).manual_seed(seed)
+    generator = torch.Generator(device="cpu").manual_seed(seed)
     negative_prompt = (
         "worst quality, low quality, bad anatomy, bad hands, text, error, missing fingers, "
         "extra digit, fewer digits, cropped, jpeg artifacts, signature, watermark, username, blurry, "
