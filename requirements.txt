@@ -1,4 +1,4 @@
-transformers.git@v4.57.3
+transformers
 accelerate
 diffusers
 peft
